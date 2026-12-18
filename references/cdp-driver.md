@@ -1,0 +1,218 @@
+# Driving the repo browser over CDP
+
+Load this when writing or reviewing the driver code. The repo's `chrome.sh` owns the
+browser; these tools only attach.
+
+**Mandatory rules for Node driver code:**
+- **Never** reinstall `playwright-core` into `/tmp/*` or `scratch/*`. Always reuse the shared cache (`~/.cache/repo-browser-session`), which both `run-cdp-check.mjs` and `cdp-connect.mjs` resolve automatically.
+- **Never** call raw `chromium.connectOverCDP()` + `page.setViewportSize()`, `ctx.newPage()`, or `page.bringToFront()` on a visible window. Use Section 1 (`run-cdp-check.mjs`) or Section 2 (`connectFocusSafe`).
+
+## 1. Fast low-token runner (`run-cdp-check.mjs`) — Preferred
+
+Prefer `scripts/run-cdp-check.mjs` (in this skill's `scripts/` folder) over ad-hoc inline `node -e` scripts or step-by-step DevTools MCP `take_snapshot` loops. One script execution handles navigation, gates, multi-viewport layout checks (`Emulation.setDeviceMetricsOverride`), inline `--eval` or `--check <file|->` interactions, focus-safe guards, minimized-window fail-fast checks, and screenshot capture, outputting one compact JSON line (~200–400 tokens).
+
+- **One-time shared `playwright-core` cache** (no per-repo reinstall, no Chromium download):
+  `mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core`
+- **Local-first rule:** Verify UI changes on `shopify theme dev` (`http://127.0.0.1:9292`) or BigCommerce Stencil CLI (`http://localhost:3000`) before remote preview/staging whenever possible to avoid Cloudflare/CAPTCHA friction.
+- **Remote login / preview code / CAPTCHA flow:**
+  1. Ensure the repo's persistent session is in visible (focus-safe) mode (default `BROWSER_HEADLESS=0`; if currently headless, run `BROWSER_HEADLESS=0 .browser/bin/chrome.sh start` or `.browser/bin/chrome.sh start --headed` to switch modes while keeping `.browser/profile`).
+  2. Have the user complete storefront password, Admin login, BigCommerce preview code, or any CAPTCHA once in that `.browser/` window so cookies stay in `.browser/profile`.
+  3. Re-run `run-cdp-check.mjs`. If it exits `2` (`NEEDS_MANUAL_ACTION`), stop retrying immediately and ask the user to complete the manual gate in the visible `.browser/` window.
+
+Example invocations:
+
+```bash
+# Multi-viewport + inline selector assertions + no-overflow + 3P script blocker + compact JPEG
+node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
+  --cdp http://127.0.0.1:9333 --url https://store.example.com/products/demo \
+  --viewports desktop,mobile --assert-no-overflow --block-3p \
+  --expect 'form[action*="/cart/add"]' --inspect '.product__title' \
+  --screenshot r1_ac1.jpg --format jpeg --quality 80
+
+# Quick inline interaction + screenshot without writing a separate script
+node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
+  --cdp http://127.0.0.1:9333 --url http://127.0.0.1:9292/products/demo \
+  --eval "await page.click('button[name=add]'); await page.waitForSelector('.cart-drawer.is-open'); return { ok: true };" \
+  --viewports desktop,mobile --screenshot r1_atc.png
+
+# Live/Production gate on a clean throwaway session (keeps .browser/profile logins intact)
+BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=9499 .browser/bin/chrome.sh start
+node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
+  --cdp http://127.0.0.1:9499 --url https://store.example.com/ --live --clip '.site-header' --screenshot r1_live_header.png
+
+# Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, args })
+node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
+  --cdp http://127.0.0.1:9333 --url https://store.example.com/products/demo --check ./tmp/atc-flow.mjs
+```
+
+## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
+
+When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session`, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), and cleans up on `close()`:
+
+```js
+import fs from 'node:fs';
+import path from 'node:path';
+import { connectFocusSafe } from '/home/wgt-dev/.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs';
+
+const cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9333';
+const appUrl = process.env.APP_URL || 'http://127.0.0.1:4100/';
+const errors = [];
+
+const { page, setViewport, assertNotMinimized, close } = await connectFocusSafe(cdpUrl);
+try {
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('requestfailed', (r) => errors.push(`${r.method()} ${r.url()} ${r.failure()?.errorText}`));
+
+  const activeTaskDir = process.env.TASK_DIR || (fs.existsSync('tasks') ? fs.readdirSync('tasks').find((d) => !d.startsWith('.') && fs.statSync(path.join('tasks', d)).isDirectory()) : null);
+  const evidenceDir = activeTaskDir ? path.join('tasks', activeTaskDir, 'evidence', 'screenshots') : '.browser/screenshots';
+  fs.mkdirSync(evidenceDir, { recursive: true });
+
+  await setViewport('desktop');
+  await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
+  await page.getByRole('button', { name: 'Save' }).click();
+  await page.waitForSelector('[data-testid="saved"]', { timeout: 5000 });
+  await assertNotMinimized();
+  await page.screenshot({ path: path.join(evidenceDir, 'r1_ac1_desktop_1440.png'), fullPage: true });
+} finally {
+  await close();                                    // cleans guards + detaches only, never stops Chrome
+}
+if (errors.length) { console.error(errors); process.exitCode = 1; }
+```
+
+## 3. Python
+
+Do **not** call `page.set_viewport_size()`, `ctx.new_page()`, or `page.bring_to_front()` on a visible Chrome window — use CDP `Emulation.setDeviceMetricsOverride` (`dontSetVisibleSize: True`) and `Emulation.setFocusEmulationEnabled`:
+
+```python
+import glob, os
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as p:
+    browser = p.chromium.connect_over_cdp("http://127.0.0.1:9333")
+    ctx = browser.contexts[0]
+    page = ctx.pages[0]
+    cdp = ctx.new_cdp_session(page)
+    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    cdp.send("Emulation.setDeviceMetricsOverride", {
+        "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False, "dontSetVisibleSize": True
+    })
+
+    task_dirs = [d for d in glob.glob('tasks/*') if os.path.isdir(d) and not os.path.basename(d).startswith('.')]
+    evidence_dir = os.path.join(task_dirs[0], 'evidence', 'screenshots') if task_dirs else '.browser/screenshots'
+    os.makedirs(evidence_dir, exist_ok=True)
+
+    page.goto("http://127.0.0.1:4100/", wait_until="domcontentloaded")
+    page.screenshot(path=os.path.join(evidence_dir, "r1_ac1_desktop_1440.png"), full_page=True)
+    cdp.send("Emulation.clearDeviceMetricsOverride")
+    browser.close()          # detach only
+```
+
+## Assertions that count as a real UI check
+
+| Check | Evidence to keep |
+|---|---|
+| Element appears/changes after an interaction | selector assertion + screenshot in `tasks/<TASK_DIR>/evidence/screenshots/` (or `.browser/screenshots/` if standalone) |
+| No console errors | collected `errors` array (empty) printed in the report |
+| Data persisted | reload the page and assert the value survived |
+| Responsive/layout | two viewports, both screenshots |
+
+A navigation without an interaction is a smoke check; say so instead of reporting a
+verified flow.
+
+## Never steal the user's window focus
+
+A shared `attach()` or check script runs on **every** command, so calling Playwright methods that manipulate OS window state makes the visible browser jump over the user's editor or terminal.
+
+The three Playwright CDP culprits (plus X11 input focus):
+
+1. **`page.setViewportSize()` -> `Browser.setWindowBounds`**: Resizes/restores the native OS window and triggers WM focus/raise on Linux (GNOME Wayland/X11) and macOS. Replace with `Emulation.setDeviceMetricsOverride({ width, height, deviceScaleFactor: 1, mobile: false, dontSetVisibleSize: true })`.
+2. **`ctx.newPage()` -> `Target.createTarget` (foreground)**: Creates an active tab and raises the window. Reuse `ctx.pages()[0]`, or create background tabs via `Target.createTarget({ url: 'about:blank', background: true })`.
+3. **`page.bringToFront()` -> `Page.bringToFront`**: Explicitly activates and raises the browser window. Gate behind `--allow-focus` / `BROWSER_FOCUS=1`, and keep background tabs responsive with `Emulation.setFocusEmulationEnabled({ enabled: true })`.
+4. **Linux `--ozone-platform=x11` on `page.click()`**: Under XWayland, `Input.dispatchMouseEvent` shifts `_NET_ACTIVE_WINDOW` to Chrome. On GNOME Wayland, `chrome.sh` defaults to `--ozone-platform=wayland` (overridable via `BROWSER_OZONE_PLATFORM`), or use `--xvfb` (`BROWSER_XVFB=1`) for total isolation.
+
+`scripts/run-cdp-check.mjs` applies all of these focus-safe guards automatically (`applyViewport`, `createBackgroundPage`, `applyNoFocusGuards`, plus temporary `window.focus = () => {}` cleaned up on exit). For standalone scripts, import `connectFocusSafe` from `scripts/cdp-connect.mjs` (or `applyNoFocusGuards` re-exported from `scripts/run-cdp-check.mjs`) or use the raw CDP pattern below:
+
+```js
+const cdp = await ctx.newCDPSession(page);
+await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+await cdp.send('Emulation.setDeviceMetricsOverride', {
+  width: 1440, height: 900, deviceScaleFactor: 1, mobile: false, dontSetVisibleSize: true,
+});
+// Background tab if needed:
+const bCdp = await browser.newBrowserCDPSession();
+await bCdp.send('Target.createTarget', { url: 'about:blank', background: true });
+await bCdp.detach();
+```
+
+And `chrome.sh` passes the render-while-unfocused flags so screenshots and clicks work without raising the window:
+
+```
+--ozone-platform=wayland                  # Linux Wayland default; use x11 only under X11/Xvfb
+--disable-backgrounding-occluded-windows
+--disable-renderer-backgrounding
+--disable-background-timer-throttling
+```
+
+### macOS (measured 2026-11-11, Chrome 157, visible window)
+
+| Step | Frontmost app (`lsappinfo front`) |
+|---|---|
+| `open -g -n -a "Google Chrome" --args ...` (new instance) | Chrome takes focus for about 1 s **even with `-g`** |
+| Same launch through `chrome.sh start` | Focus is handed back with `open -a <previous app>` right after CDP is up |
+| Drive the open tab: `goto`, `click`, `selectOption`, `hover`, key press, screenshot, reload | No change, 80+ samples at 0.25 s |
+| `ctx.newPage()` | Not tested: it activates the tab, so avoid it |
+
+Headless (`BROWSER_HEADLESS=1`) never shows a window or takes focus. Verify a run with
+`chrome.sh front` before and after.
+
+### Shopify preview bar
+
+A storefront opened with `?preview_theme_id=` gets a bottom iframe
+(`#PBarNextFrameWrapper`) that intercepts clicks on bottom-fixed UI such as a sticky
+add-to-cart bar. Hide it in the test with
+`page.addStyleTag({ content: '#PBarNextFrameWrapper{display:none !important}' })`.
+Note: hiding `#PBarNextFrameWrapper` via CSS is **only** allowed during preview-theme testing when the bar obstructs a bottom-fixed element (like sticky ATC); it is **strictly forbidden** when testing Live/Production.
+
+### Mobile viewport
+
+`page.setViewportSize({ width: 375, height: 812 })` keeps a desktop user agent and a
+classic scrollbar, so the layout width is narrower than 375. For a faithful phone check
+send CDP `Emulation.setDeviceMetricsOverride` with `mobile: true`.
+
+### GNOME/Wayland (Linux)
+
+Measured on Chrome 152 + GNOME Shell 46 (`focus-new-windows: 'strict'`):
+
+| Setup / Action | Result |
+|---|---|
+| `--ozone-platform=x11` + `page.click()` | Steals XWayland `_NET_ACTIVE_WINDOW` focus from another active X11 window |
+| `--ozone-platform=wayland` + `goto`, `click`, `fill`, `Emulation.setDeviceMetricsOverride`, `screenshot`, `Target.createTarget({ background: true })` | CDP binds cleanly and `hasFocus`/`blurs` on the active foreground window stay untouched (`0` blurs) |
+| `--ozone-platform=wayland` + `page.setViewportSize()` or `page.bringToFront()` | Steals focus (`hasFocus=false`, `blurs=1`) via `Browser.setWindowBounds` / `Page.bringToFront` |
+| `Browser.setWindowBounds` with negative `left/top` | WM clamps back on-screen immediately |
+| `windowState: "minimized"` | Chrome stops rendering (`page.screenshot` times out) |
+| `.browser/bin/chrome.sh start --xvfb` (`BROWSER_XVFB=1`) | Runs full non-headless Chrome (`--ozone-platform=x11` on an isolated `Xvfb` display) with zero desktop window or focus impact |
+
+So the honest contract: visible focus-safe (`BROWSER_HEADLESS=0`, `--ozone-platform=wayland` on Wayland) + `run-cdp-check.mjs` focus guards is the default so you can watch and solve logins/CAPTCHAs without losing focus; use `--xvfb` when you need full non-headless rendering without any desktop window, or `--headless` (`BROWSER_HEADLESS=1`) when headless is preferred.
+
+## Host network blocks (VN residential ISP)
+
+Symptom: the app is fine but the site resets connections. Two layers: poisoned
+DNS (answers `127.0.0.1`) and an SNI-triggered RST mid-ClientHello. Fix DNS with
+DoT and add a local SNI-splitting SOCKS proxy, keeping the residential IP.
+
+**Proxy bypass flags rot.** A config that worked for weeks can start failing
+silently — the automation then records `network_error` and may write its own
+"paused" flag. Measure the proxy before debugging the browser: run the proxy on
+scratch ports with each candidate strategy and `GET` the blocked URL. Last
+measurement: `--split`, `--disorder`, `--oob`, `--tlsrec` variants worked, every
+`--auto=*` variant failed (the one in use had been `--auto=torst`). Clear a stale
+pause flag only after proving the network is back.
+
+## Pitfalls
+
+- `contexts()[0]` is the shared profile. With `BROWSER_TMP_PROFILE=1` it is a fresh
+  profile and has no pages — `newPage()` first.
+- `browser.close()` only detaches; leave `chrome.sh stop` to the session owner.
+- File downloads and permissions belong to the profile; do not clear them to "reset".
+- Timeouts: 5s for UI assertions is plenty on a local build; a longer wait usually
+  hides a real failure.

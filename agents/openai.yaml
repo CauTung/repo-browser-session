@@ -1,0 +1,4 @@
+interface:
+  display_name: "Repo Browser Session"
+  short_description: "Drive a repo's own isolated Chrome over CDP"
+  default_prompt: "Use $repo-browser-session for the requested scoped work in this repository."
