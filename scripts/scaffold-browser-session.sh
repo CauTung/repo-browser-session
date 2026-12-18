@@ -70,10 +70,27 @@ port_free() {
   return 0
 }
 
+REPO_ABS="$(cd "$REPO" && pwd -P)"
+PARENT_DIR="$(dirname "$REPO_ABS")"
+port_claimed() {
+  local p="$1" cfg
+  for cfg in "$PARENT_DIR"/*/.browser/config.env "$PARENT_DIR"/*/*/.browser/config.env; do
+    [ -f "$cfg" ] || continue
+    [ "$cfg" = "$B/config.env" ] && continue
+    grep -qE "^[[:space:]]*BROWSER_(CDP_)?PORT=['\"]?${p}['\"]?([[:space:]]|$)" "$cfg" 2>/dev/null && return 0
+  done
+  return 1
+}
+
 PORT_START="${BROWSER_PORT_START:-9400}"
 PORT_END="${BROWSER_PORT_END:-9499}"
 if [ -z "$PORT" ]; then
-  for p in $(seq "$PORT_START" "$PORT_END"); do port_free "$p" && { PORT="$p"; break; }; done
+  for p in $(seq "$PORT_START" "$PORT_END"); do
+    if port_free "$p" && ! port_claimed "$p"; then PORT="$p"; break; fi
+  done
+  if [ -z "$PORT" ]; then
+    for p in $(seq "$PORT_START" "$PORT_END"); do port_free "$p" && { PORT="$p"; break; }; done
+  fi
 fi
 [ -n "$PORT" ] || { echo "scaffold: no free port in ${PORT_START}-${PORT_END}" >&2; exit 1; }
 
@@ -242,11 +259,17 @@ listener_lookup() {
 # Sets OWNER_STATE = owned | foreign | free | unknown, plus OWNED_PIDS and FOREIGN_PID.
 check_owner() {
   OWNER_STATE=free; OWNED_PIDS=""; FOREIGN_PID=""; OWNER_NOTE=""
-  local p rc
+  local p rc cdp_up=0
   listener_lookup
+  if [ "$LISTEN_STATE" = free ] && cdp; then
+    cdp_up=1
+    # Chrome may have bound the port between listener_lookup and cdp; re-check before declaring foreign.
+    sleep 0.1
+    listener_lookup
+  fi
   case "$LISTEN_STATE" in
     unknown) OWNER_STATE=unknown; OWNER_NOTE="$LISTEN_ERR"; return ;;
-    free) cdp && OWNER_STATE=foreign   # CDP answers but no tool names a listener: not ours
+    free) [ "$cdp_up" = 1 ] && OWNER_STATE=foreign   # CDP answers but no tool names a listener: not ours
           return ;;
   esac
   if [ -z "$LISTEN_PIDS" ]; then OWNER_STATE=foreign; OWNER_NOTE="$LISTEN_ERR"; return; fi

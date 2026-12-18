@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,14 +6,20 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assertNoAuthChallenge,
+  bootstrapPlaywrightCache,
   captureGateSnapshot,
+  connectFocusSafe,
   connectOverCdpSafe,
   detectBlockingGateSnapshot,
+  detectChromeBinary,
   NeedsManualActionError,
+  resolveCacheDir,
   resolveCdpUrl,
   resolveSkillDir,
   runBatch,
+  runDoctor,
   selectPrimaryPage,
+  verifyRepoBrowserOwnership,
 } from '../scripts/cdp-connect.mjs';
 import {
   evaluateLiveGate,
@@ -355,5 +362,113 @@ test('resolveSkillDir supports Gemini default, Claude, Codex, .agents, and REPO_
     if (prevEnv === undefined) delete process.env.REPO_BROWSER_SKILL_DIR;
     else process.env.REPO_BROWSER_SKILL_DIR = prevEnv;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('bootstrapPlaywrightCache invokes pnpm/npm with PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1', () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-cache-'));
+  const calls = [];
+  const fakeRunner = (cmd, args, opts) => {
+    calls.push({ cmd, args, env: opts.env });
+    return { status: 0, stdout: 'ok', stderr: '' };
+  };
+  try {
+    const res = bootstrapPlaywrightCache({ cacheDir: tmpCache, runner: fakeRunner });
+    assert.equal(res.ok, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].env.PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD, '1');
+    assert.ok(calls[0].args.includes('playwright-core'));
+    assert.equal(fs.existsSync(path.join(tmpCache, 'package.json')), true);
+  } finally {
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
+
+test('detectChromeBinary and runDoctor report structured status without mutating cwd', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-doc-'));
+  const fakeChrome = path.join(tmpRepo, 'fake-chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(tmpRepo, '.browser'));
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'config.env'),
+    `BROWSER_PORT=9498\nBROWSER_CHROME_PATH=${fakeChrome}\n`
+  );
+
+  const prevExitCode = process.exitCode;
+  try {
+    assert.equal(detectChromeBinary(tmpRepo, tmpRepo), fakeChrome);
+    const report = await runDoctor({ cwd: tmpRepo, quiet: true });
+    assert.equal(report.node.ok, true);
+    assert.equal(report.chrome.ok, true);
+    assert.equal(report.chrome.path, fakeChrome);
+    assert.equal(report.repoBrowser.exists, true);
+    assert.equal(report.repoBrowser.cdpUrl, 'http://127.0.0.1:9498');
+    assert.equal(typeof report.tools.lsof, 'boolean');
+    assert.equal(typeof report.tools.curl, 'boolean');
+    assert.equal(resolveCacheDir('/tmp/u'), '/tmp/u/.cache/repo-browser-session');
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('runDoctor and connectFocusSafe fail closed on chrome.sh status exit 3 conflict', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-conflict-'));
+  const fakeChrome = path.join(tmpRepo, 'fake-chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(tmpRepo, '.browser', 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'config.env'),
+    `BROWSER_PORT=9497\nBROWSER_CHROME_PATH=${fakeChrome}\n`
+  );
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'bin', 'chrome.sh'),
+    '#!/bin/sh\necho "CONFLICT: port 9497 is held by pid 999" >&2\nexit 3\n',
+    { mode: 0o755 }
+  );
+
+  const prevExitCode = process.exitCode;
+  try {
+    const own = verifyRepoBrowserOwnership('http://127.0.0.1:9497', tmpRepo);
+    assert.equal(own.checked, true);
+    assert.equal(own.conflict, true);
+
+    const report = await runDoctor({ cwd: tmpRepo, quiet: true });
+    assert.equal(report.status, 'FAIL');
+    assert.equal(report.repoBrowser.cdpReachable, false);
+    assert.equal(report.repoBrowser.sessionStatus, 'conflict');
+    assert.equal(report.repoBrowser.portConflict, true);
+
+    await assert.rejects(
+      () => connectFocusSafe('', { cwd: tmpRepo }),
+      /Refusing to attach to http:\/\/127\.0\.0\.1:9497/
+    );
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('scaffold-browser-session.sh avoids ports already claimed in sibling config.env', () => {
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-parent-'));
+  const repoA = path.join(tmpParent, 'repo-a');
+  const repoB = path.join(tmpParent, 'repo-b');
+  const fakeChrome = path.join(tmpParent, 'fake-chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(repoA, '.browser'), { recursive: true });
+  fs.writeFileSync(path.join(repoA, '.browser', 'config.env'), 'BROWSER_PORT=9400\n');
+  fs.mkdirSync(repoB, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repoB });
+
+  const scaffoldPath = path.resolve('scripts/scaffold-browser-session.sh');
+  try {
+    execFileSync('bash', [scaffoldPath, repoB, '--chrome', fakeChrome], {
+      env: { ...process.env, BROWSER_PORT_START: '9400', BROWSER_PORT_END: '9405' },
+    });
+    const cfgB = fs.readFileSync(path.join(repoB, '.browser', 'config.env'), 'utf8');
+    assert.match(cfgB, /BROWSER_PORT=9401\b/);
+    execFileSync('bash', ['-n', path.join(repoB, '.browser', 'bin', 'chrome.sh')]);
+  } finally {
+    fs.rmSync(tmpParent, { recursive: true, force: true });
   }
 });

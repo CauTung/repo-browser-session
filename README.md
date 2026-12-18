@@ -16,9 +16,11 @@ Each project gets its own Chrome process, `--user-data-dir` profile, and CDP por
 
 - **Node.js** `>= 20` (tested on Node `v24.13.0`)
 - **Google Chrome / Chromium** installed on macOS or Linux
-- **Shared `playwright-core` cache** (installed once, no Chromium download needed):
+- **Shared `playwright-core` cache** (installed once, no Chromium download needed — or auto-bootstrapped via `--doctor --bootstrap` / `REPO_BROWSER_AUTO_BOOTSTRAP=1`):
 
 ```bash
+node scripts/run-cdp-check.mjs --doctor --bootstrap
+# or manually:
 mkdir -p ~/.cache/repo-browser-session
 pnpm --dir ~/.cache/repo-browser-session add playwright-core
 ```

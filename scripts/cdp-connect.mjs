@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -83,6 +84,42 @@ export function resolveCdpUrl(explicitUrl = '', cwd = process.cwd()) {
 }
 
 /**
+ * Verify repo .browser/bin/chrome.sh ownership for loopback CDP endpoints so we never
+ * attach to another repo's Chrome when config.env ports collide.
+ */
+export function verifyRepoBrowserOwnership(cdpUrl, cwd = process.cwd()) {
+  const chromeSh = path.join(cwd, '.browser', 'bin', 'chrome.sh');
+  if (!fs.existsSync(chromeSh)) {
+    return { checked: false, owned: false, conflict: false, exitCode: null, output: '' };
+  }
+  let port = '';
+  try {
+    const u = new URL(cdpUrl);
+    if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
+      port = u.port || '';
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  const env = { ...process.env };
+  if (port) env.BROWSER_CDP_PORT = port;
+  const res = spawnSync(chromeSh, ['status'], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  const output = truncate(`${res.stderr || ''}\n${res.stdout || ''}`.trim(), 240);
+  return {
+    checked: true,
+    owned: res.status === 0,
+    conflict: res.status === 3,
+    exitCode: res.status,
+    output,
+  };
+}
+
+/**
  * Pick the primary usable tab (skipping closed, devtools://, chrome://, and extension tabs).
  */
 export async function selectPrimaryPage(browser, ctx, { allowFocus = false } = {}) {
@@ -120,12 +157,13 @@ export async function connectOverCdpSafe(chromium, cdpUrl) {
   }
 }
 
-/**
- * Resolve playwright-core from cwd ancestors, NODE_PATH, REPO_BROWSER_CACHE_DIR, or shared cache.
- */
-export async function loadPlaywrightCore() {
+export function resolveCacheDir(home = os.homedir()) {
+  return process.env.REPO_BROWSER_CACHE_DIR || path.join(home, '.cache', 'repo-browser-session');
+}
+
+function getPlaywrightSearchPaths(cwd = process.cwd(), home = os.homedir()) {
   const searchPaths = [];
-  let cur = process.cwd();
+  let cur = cwd;
   while (true) {
     searchPaths.push(path.join(cur, 'node_modules'));
     const parent = path.dirname(cur);
@@ -140,12 +178,124 @@ export async function loadPlaywrightCore() {
   if (process.env.REPO_BROWSER_CACHE_DIR) {
     searchPaths.push(path.join(process.env.REPO_BROWSER_CACHE_DIR, 'node_modules'));
   }
-  const home = os.homedir();
   searchPaths.push(
     path.join(home, '.cache', 'repo-browser-session', 'node_modules'),
     path.join(home, '.local', 'share', 'repo-browser-session', 'node_modules')
   );
+  return searchPaths;
+}
 
+export function findExecutableInPath(binName) {
+  if (!binName) return null;
+  if (binName.includes(path.sep)) {
+    try {
+      fs.accessSync(binName, fs.constants.X_OK);
+      return binName;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, binName);
+    try {
+      const st = fs.statSync(candidate);
+      if (st.isFile()) {
+        fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      }
+    } catch {
+      // keep searching
+    }
+  }
+  return null;
+}
+
+export function detectChromeBinary(cwd = process.cwd(), home = os.homedir()) {
+  const configPath = path.join(cwd, '.browser', 'config.env');
+  const candidates = [];
+  if (process.env.BROWSER_CHROME) candidates.push(process.env.BROWSER_CHROME);
+  if (fs.existsSync(configPath)) {
+    try {
+      const raw = fs.readFileSync(configPath, 'utf8');
+      const m = /^\s*BROWSER_CHROME_PATH\s*=\s*["']?([^"'\n]+)["']?/m.exec(raw);
+      if (m?.[1]) candidates.push(m[1].trim());
+    } catch {
+      // ignore
+    }
+  }
+  candidates.push(
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    path.join(home, 'Applications', 'Google Chrome.app', 'Contents/MacOS/Google Chrome'),
+    '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+    'google-chrome',
+    'google-chrome-stable',
+    'chromium',
+    'chromium-browser'
+  );
+  for (const c of candidates) {
+    const found = findExecutableInPath(c);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function probePlaywrightCore(cwd = process.cwd(), home = os.homedir()) {
+  const req = createRequire(import.meta.url);
+  try {
+    const resolved = req.resolve('playwright-core', {
+      paths: getPlaywrightSearchPaths(cwd, home),
+    });
+    return { ok: true, resolvedPath: resolved };
+  } catch {
+    return { ok: false, resolvedPath: null };
+  }
+}
+
+/**
+ * Install playwright-core into the shared cache without downloading Chromium binaries.
+ */
+export function bootstrapPlaywrightCache({ cacheDir = resolveCacheDir(), runner = spawnSync } = {}) {
+  const pnpmBin = findExecutableInPath('pnpm');
+  const npmBin = findExecutableInPath('npm');
+  const manager = pnpmBin ? 'pnpm' : npmBin ? 'npm' : null;
+  if (!manager) {
+    throw new Error('Cannot bootstrap playwright-core cache: neither pnpm nor npm is installed on PATH.');
+  }
+
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const pkgJson = path.join(cacheDir, 'package.json');
+  if (!fs.existsSync(pkgJson)) {
+    fs.writeFileSync(pkgJson, JSON.stringify({ name: 'repo-browser-session-cache', private: true }, null, 2));
+  }
+
+  const args =
+    manager === 'pnpm'
+      ? ['--dir', cacheDir, 'add', 'playwright-core']
+      : ['--prefix', cacheDir, 'install', '--no-save', 'playwright-core'];
+
+  const res = runner(manager, args, {
+    encoding: 'utf8',
+    env: { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' },
+  });
+  if (res.status !== 0) {
+    const detail = truncate(res.stderr || res.stdout || `exit ${res.status}`, 240);
+    throw new Error(`Failed to bootstrap playwright-core via ${manager} in ${cacheDir}: ${detail}`);
+  }
+  return { ok: true, manager, cacheDir };
+}
+
+/**
+ * Resolve playwright-core from cwd ancestors, NODE_PATH, REPO_BROWSER_CACHE_DIR, or shared cache.
+ * Set REPO_BROWSER_AUTO_BOOTSTRAP=1 (or pass { autoBootstrap: true }) to install into shared cache if missing.
+ */
+export async function loadPlaywrightCore({
+  autoBootstrap = process.env.REPO_BROWSER_AUTO_BOOTSTRAP === '1',
+} = {}) {
+  const searchPaths = getPlaywrightSearchPaths();
   const req = createRequire(import.meta.url);
   try {
     const resolved = req.resolve('playwright-core', { paths: searchPaths });
@@ -156,8 +306,14 @@ export async function loadPlaywrightCore() {
       const mod = await import('playwright-core');
       return mod.chromium ? mod : (mod.default ?? mod);
     } catch {
+      if (autoBootstrap) {
+        bootstrapPlaywrightCache();
+        const resolved = req.resolve('playwright-core', { paths: getPlaywrightSearchPaths() });
+        const mod = await import(pathToFileURL(resolved).href);
+        return mod.chromium ? mod : (mod.default ?? mod);
+      }
       throw new Error(
-        'Cannot resolve "playwright-core". Install once in shared cache without browsers: `mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core`'
+        `Cannot resolve "playwright-core". Bootstrap shared cache once via \`node "${path.join(resolveSkillDir(), 'scripts', 'run-cdp-check.mjs')}" --doctor --bootstrap\` (or \`mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core\`).`
       );
     }
   }
@@ -579,9 +735,19 @@ export async function connectFocusSafe(
   {
     allowFocus = process.env.BROWSER_FOCUS === '1',
     defaultTimeout = Number(process.env.BROWSER_DEFAULT_TIMEOUT) || 0,
+    cwd = process.cwd(),
   } = {}
 ) {
-  const resolvedCdpUrl = resolveCdpUrl(cdpUrl);
+  const hasExplicitOverride = Boolean(cdpUrl || process.env.CDP_URL);
+  const resolvedCdpUrl = resolveCdpUrl(cdpUrl, cwd);
+  if (!hasExplicitOverride) {
+    const ownership = verifyRepoBrowserOwnership(resolvedCdpUrl, cwd);
+    if (ownership.conflict) {
+      throw new Error(
+        `Refusing to attach to ${resolvedCdpUrl}: port is held by another process (${ownership.output || 'chrome.sh status exit 3'}). Start this repo on a free port with BROWSER_CDP_PORT=<free-port> .browser/bin/chrome.sh start.`
+      );
+    }
+  }
   const { chromium } = await loadPlaywrightCore();
   const browser = await connectOverCdpSafe(chromium, resolvedCdpUrl);
   const state = { usedDeviceEmulation: false };
@@ -802,4 +968,156 @@ export async function runBatch({
     console.log(JSON.stringify(summary));
   }
   return summary;
+}
+
+/**
+ * Inspect Node, Chrome binary, lsof/ss/curl, playwright-core cache, and current repo .browser/.
+ * Optionally installs playwright-core into the shared cache when bootstrap=true.
+ */
+export async function runDoctor({
+  cwd = process.cwd(),
+  home = os.homedir(),
+  bootstrap = false,
+  quiet = false,
+} = {}) {
+  const skillDir = resolveSkillDir(cwd, home);
+  const cacheDir = resolveCacheDir(home);
+  const nodeMajor = Number(process.versions.node.split('.')[0] || 0);
+  const nodeCheck = { ok: nodeMajor >= 18, version: process.version };
+
+  let pw = probePlaywrightCore(cwd, home);
+  let bootstrapped = false;
+  let bootstrapError = null;
+  if (!pw.ok && bootstrap) {
+    try {
+      bootstrapPlaywrightCache({ cacheDir });
+      pw = probePlaywrightCore(cwd, home);
+      bootstrapped = pw.ok;
+    } catch (err) {
+      bootstrapError = err?.message || String(err);
+    }
+  }
+
+  const chromePath = detectChromeBinary(cwd, home);
+  const tools = {
+    lsof: Boolean(findExecutableInPath('lsof')),
+    ss: Boolean(findExecutableInPath('ss')),
+    curl: Boolean(findExecutableInPath('curl')),
+    xvfb: Boolean(findExecutableInPath('Xvfb')),
+    pnpm: Boolean(findExecutableInPath('pnpm')),
+    npm: Boolean(findExecutableInPath('npm')),
+  };
+  const portToolsOk = (tools.lsof || tools.ss) && tools.curl;
+
+  const browserDir = path.join(cwd, '.browser');
+  const hasBrowserDir = fs.existsSync(browserDir);
+  const hasChromeSh = fs.existsSync(path.join(browserDir, 'bin', 'chrome.sh'));
+  const cdpUrl = resolveCdpUrl('', cwd);
+  let cdpReachable = false;
+  let sessionStatus = null;
+  let portConflict = false;
+  let conflictDetail = '';
+
+  if (hasBrowserDir && hasChromeSh) {
+    const ownership = verifyRepoBrowserOwnership(cdpUrl, cwd);
+    if (ownership.owned) {
+      cdpReachable = true;
+      sessionStatus = 'up';
+    } else if (ownership.conflict) {
+      cdpReachable = false;
+      sessionStatus = 'conflict';
+      portConflict = true;
+      conflictDetail = ownership.output;
+    } else {
+      cdpReachable = false;
+      sessionStatus = ownership.exitCode === 1 ? 'down' : 'unknown';
+    }
+  } else if (hasBrowserDir && typeof fetch === 'function') {
+    try {
+      const res = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(800) });
+      cdpReachable = res.ok;
+    } catch {
+      cdpReachable = false;
+    }
+  }
+
+  const fixes = [];
+  if (!nodeCheck.ok) fixes.push('Upgrade Node.js to >= 18');
+  if (!pw.ok) {
+    fixes.push(
+      `node "${path.join(skillDir, 'scripts', 'run-cdp-check.mjs')}" --doctor --bootstrap`
+    );
+  }
+  if (!chromePath) {
+    fixes.push('Install Google Chrome / Chromium or set BROWSER_CHROME=/path/to/chrome');
+  }
+  if (!portToolsOk) {
+    fixes.push('Install curl and either lsof or iproute2 (ss)');
+  }
+  if (portConflict) {
+    fixes.push(
+      `Configured port ${cdpUrl} is held by another process; run with BROWSER_CDP_PORT=<free-port> or update .browser/config.env`
+    );
+  }
+
+  const ok = nodeCheck.ok && pw.ok && Boolean(chromePath) && portToolsOk && !portConflict;
+  const report = {
+    status: ok ? 'PASS' : 'FAIL',
+    platform: process.platform,
+    skillDir,
+    cacheDir,
+    node: nodeCheck,
+    playwrightCore: {
+      ok: pw.ok,
+      ...(pw.resolvedPath ? { path: pw.resolvedPath } : {}),
+      ...(bootstrapped ? { bootstrapped: true } : {}),
+      ...(bootstrapError ? { bootstrapError } : {}),
+    },
+    chrome: {
+      ok: Boolean(chromePath),
+      ...(chromePath ? { path: chromePath } : {}),
+    },
+    tools,
+    repoBrowser: {
+      exists: hasBrowserDir,
+      configEnv: fs.existsSync(path.join(browserDir, 'config.env')),
+      chromeSh: hasChromeSh,
+      cdpUrl,
+      ...(hasBrowserDir ? { cdpReachable } : {}),
+      ...(sessionStatus ? { sessionStatus } : {}),
+      ...(portConflict ? { portConflict: true, conflictDetail } : {}),
+    },
+    ...(fixes.length > 0 ? { fixes } : {}),
+  };
+
+  process.exitCode = ok ? 0 : 1;
+  if (!quiet) {
+    console.log(JSON.stringify(report));
+  }
+  return report;
+}
+
+function isConnectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(path.resolve(process.argv[1]))
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (isConnectEntrypoint()) {
+  const args = process.argv.slice(2);
+  if (args.includes('--doctor') || args.includes('--bootstrap')) {
+    runDoctor({ bootstrap: args.includes('--bootstrap') }).catch((err) => {
+      console.log(JSON.stringify({ status: 'FAIL', error: truncate(err?.message || String(err), 300) }));
+      process.exitCode = 1;
+    });
+  } else {
+    console.log('Usage: node cdp-connect.mjs --doctor [--bootstrap]');
+    process.exitCode = 2;
+  }
 }

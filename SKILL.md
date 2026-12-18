@@ -60,8 +60,8 @@ Exit codes: `0` ok, `1` down, failed or unverifiable, `2` bad usage, `3` port he
 ## Drive it & Evidence Routing
 
 Load [CDP driver](references/cdp-driver.md) when writing driver code.
-- **Default (`run-cdp-check.mjs`)**: Run `scripts/run-cdp-check.mjs` (supports `--eval`, `--check <file|->`, `--viewports desktop,mobile`, `--block-3p`, `--expect`, `--inspect`, `--assert-no-overflow`, `--live`, `--timeout <ms>`). Resolves `~/.cache/repo-browser-session`, applies focus-safe guards, and emits one JSON line (`PASS`, `FAIL`, `NEEDS_MANUAL_ACTION`, or `DIRTY_PREVIEW_SESSION`).
-- **Standalone Node (`cdp-connect.mjs`)**: Import `connectFocusSafe` + `assertNoAuthChallenge` from `scripts/cdp-connect.mjs`. Never write raw `connectOverCDP()` + `setViewportSize`/`newPage`/`bringToFront`, and never reinstall `playwright-core` into `/tmp` or `scratch/` (cache once: `mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core`).
+- **Default (`run-cdp-check.mjs`)**: Run `scripts/run-cdp-check.mjs` (supports `--eval`, `--check <file|->`, `--viewports desktop,mobile`, `--block-3p`, `--expect`, `--inspect`, `--assert-no-overflow`, `--live`, `--timeout <ms>`, `--doctor [--bootstrap]`). Resolves `~/.cache/repo-browser-session`, applies focus-safe guards, and emits one JSON line (`PASS`, `FAIL`, `NEEDS_MANUAL_ACTION`, or `DIRTY_PREVIEW_SESSION`).
+- **Standalone Node (`cdp-connect.mjs`)**: Import `connectFocusSafe` + `assertNoAuthChallenge` from `scripts/cdp-connect.mjs`. Never write raw `connectOverCDP()` + `setViewportSize`/`newPage`/`bringToFront`, and never reinstall `playwright-core` into `/tmp` or `scratch/` (if missing on a new machine, run `node scripts/run-cdp-check.mjs --doctor --bootstrap` or set `REPO_BROWSER_AUTO_BOOTSTRAP=1`).
 - **Remote Login / CAPTCHA Gate**: Ensure `.browser/` is visible (`BROWSER_HEADLESS=0` or `chrome.sh start --headed`). If `run-cdp-check.mjs` or `assertNoAuthChallenge()` exits `2` (`NEEDS_MANUAL_ACTION`), stop retrying immediately and ask the user to complete login/password/CAPTCHA once in that window.
 
 ### Bulk Admin / CMS & Multi-Step Flows

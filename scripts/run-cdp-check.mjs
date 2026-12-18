@@ -17,7 +17,11 @@ import {
   assertNotMinimized,
   connectFocusSafe,
   resolveSkillDir,
+  resolveCacheDir,
   resolveCdpUrl,
+  verifyRepoBrowserOwnership,
+  bootstrapPlaywrightCache,
+  runDoctor,
   selectPrimaryPage,
   connectOverCdpSafe,
   truncate,
@@ -36,7 +40,11 @@ export {
   assertNotMinimized,
   connectFocusSafe,
   resolveSkillDir,
+  resolveCacheDir,
   resolveCdpUrl,
+  verifyRepoBrowserOwnership,
+  bootstrapPlaywrightCache,
+  runDoctor,
   selectPrimaryPage,
   connectOverCdpSafe,
   captureGateSnapshot,
@@ -239,6 +247,8 @@ Options:
   --allow-login-page      Do not fail on login pages (still blocks on CAPTCHA/challenges)
   --wait <event>          domcontentloaded (default) | load | networkidle
   --timeout <ms>          Navigation & assertion timeout in ms (default: 15000)
+  --doctor                Check Node, Chrome binary, lsof/ss/curl, playwright-core cache, and .browser/
+  --bootstrap             With --doctor (or standalone), install playwright-core into shared cache if missing
   -h, --help              Show this help and exit 0
 
 Exit codes:
@@ -270,6 +280,8 @@ function parseCliArgs(argv) {
     allowLoginPage: false,
     wait: 'domcontentloaded',
     timeout: 15000,
+    doctor: false,
+    bootstrap: false,
     help: false,
     extra: {},
   };
@@ -326,6 +338,10 @@ function parseCliArgs(argv) {
       opts.wait = argv[++i] ?? 'domcontentloaded';
     } else if (a === '--timeout') {
       opts.timeout = Number(argv[++i] ?? 15000) || 15000;
+    } else if (a === '--doctor') {
+      opts.doctor = true;
+    } else if (a === '--bootstrap') {
+      opts.bootstrap = true;
     } else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
@@ -513,8 +529,21 @@ async function runCli(argv) {
     process.exitCode = 0;
     return;
   }
+  if (opts.doctor || opts.bootstrap) {
+    await runDoctor({ bootstrap: opts.bootstrap });
+    return;
+  }
 
+  const hasExplicitCdpOverride = Boolean(opts.cdp || process.env.CDP_URL);
   opts.cdp = resolveCdpUrl(opts.cdp);
+  if (!hasExplicitCdpOverride) {
+    const ownership = verifyRepoBrowserOwnership(opts.cdp);
+    if (ownership.conflict) {
+      throw new Error(
+        `Refusing to attach to ${opts.cdp}: port is held by another process (${ownership.output || 'chrome.sh status exit 3'}). Start this repo on a free port with BROWSER_CDP_PORT=<free-port> .browser/bin/chrome.sh start.`
+      );
+    }
+  }
   const validWaits = new Set(['domcontentloaded', 'load', 'networkidle']);
   const waitUntil = validWaits.has(opts.wait) ? opts.wait : 'domcontentloaded';
 
