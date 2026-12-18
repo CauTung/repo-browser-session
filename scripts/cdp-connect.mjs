@@ -10,6 +10,24 @@ import { pathToFileURL } from 'node:url';
 
 const guardedPages = new WeakSet();
 const guardedContexts = new WeakSet();
+const MAX_TEXT = 200;
+
+export function truncate(str, max = MAX_TEXT) {
+  const s = String(str ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+export class NeedsManualActionError extends Error {
+  constructor(payload) {
+    super(payload?.detail || 'Manual authentication or challenge action required');
+    this.name = 'NeedsManualActionError';
+    this.code = 'NEEDS_MANUAL_ACTION';
+    this.exitCode = 2;
+    this.payload = payload;
+    this.gate = payload;
+    this.url = payload?.url || '';
+  }
+}
 
 /**
  * Resolve playwright-core from cwd ancestors, NODE_PATH, or shared cache.
@@ -231,17 +249,236 @@ export async function assertNotMinimized(cdp) {
 }
 
 /**
+ * Pure detector for login, storefront password, BigCommerce preview code,
+ * and CAPTCHA/bot challenges from a captured DOM/URL snapshot.
+ */
+export function detectBlockingGateSnapshot({
+  url = '',
+  title = '',
+  bodyTextSample = '',
+  selectors = {},
+  allowLoginPage = false,
+} = {}) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    parsedUrl = null;
+  }
+
+  const hostname = (parsedUrl?.hostname || '').toLowerCase();
+  const pathname = (parsedUrl?.pathname || '').toLowerCase();
+  const normalizedPath = pathname.replace(/\/+$/, '') || '/';
+  const titleStr = String(title || '');
+  const bodyStr = String(bodyTextSample || '');
+
+  const manualNextStep =
+    'Stop retrying automatically. Start or switch to a visible session (`BROWSER_HEADLESS=0 .browser/bin/chrome.sh start`), ask the user to complete the login/preview-code/CAPTCHA step once manually in that window, then re-run this check.';
+
+  // 1. CAPTCHA / anti-bot challenges (avoid false positives from passive footer badges on full storefronts)
+  const isChallengeUrl =
+    /\/challenge(?:\/|$)/i.test(pathname) ||
+    /\/challenges\/user_verification/i.test(pathname) ||
+    /\/cdn-cgi\/challenge-platform/i.test(pathname);
+  const isChallengeTitle =
+    /just a moment|attention required|verify you are human/i.test(titleStr);
+  const isChallengeBody =
+    /verify you are human|checking your browser before accessing/i.test(bodyStr);
+  const isChallengeForm = Boolean(
+    selectors.hasChallengeForm || selectors.hasCfChallenge
+  );
+  const hasCaptchaMarkup = Boolean(
+    selectors.hasTurnstile ||
+      selectors.hasVisibleCaptchaWidget ||
+      selectors.hasHCaptcha ||
+      selectors.hasRecaptcha
+  );
+  const isChallengeWidget = hasCaptchaMarkup && !selectors.hasStorefrontLandmarks;
+
+  if (
+    isChallengeUrl ||
+    isChallengeTitle ||
+    isChallengeBody ||
+    isChallengeForm ||
+    isChallengeWidget
+  ) {
+    return {
+      reason: 'CAPTCHA_OR_CHALLENGE',
+      platform: hostname.includes('shopify')
+        ? 'shopify'
+        : hostname.includes('bigcommerce')
+          ? 'bigcommerce'
+          : 'web',
+      detail: truncate(`Blocked by CAPTCHA or anti-bot challenge at ${url || '(unknown url)'}`),
+      nextStep: manualNextStep,
+    };
+  }
+
+  // 2. Shopify Storefront Password page
+  if (normalizedPath.endsWith('/password') || selectors.hasShopifyPasswordForm) {
+    return {
+      reason: 'SHOPIFY_STOREFRONT_PASSWORD',
+      platform: 'shopify',
+      detail: truncate(`Shopify storefront password gate detected at ${url}`),
+      nextStep: manualNextStep,
+    };
+  }
+
+  // 3. Shopify Admin / Accounts / Generic /login gate
+  if (
+    !allowLoginPage &&
+    (hostname === 'accounts.shopify.com' ||
+      (hostname === 'admin.shopify.com' && Boolean(selectors.hasPasswordInput)) ||
+      (/\/login(?:\/|$)/i.test(pathname) && Boolean(selectors.hasPasswordInput)))
+  ) {
+    const isShopify = hostname.includes('shopify');
+    return {
+      reason: isShopify ? 'SHOPIFY_LOGIN_REQUIRED' : 'LOGIN_REQUIRED',
+      platform: isShopify ? 'shopify' : 'web',
+      detail: truncate(`${isShopify ? 'Shopify login' : 'Login'} required at ${url}`),
+      nextStep: manualNextStep,
+    };
+  }
+
+  // 4. BigCommerce Preview Code gate
+  if (
+    /\/preview-code(?:\/|$)/i.test(pathname) ||
+    selectors.hasBcPreviewCodeForm ||
+    /enter preview code|preview code to view/i.test(bodyStr)
+  ) {
+    return {
+      reason: 'BIGCOMMERCE_PREVIEW_CODE_REQUIRED',
+      platform: 'bigcommerce',
+      detail: truncate(`BigCommerce preview code required at ${url}`),
+      nextStep: manualNextStep,
+    };
+  }
+
+  // 5. BigCommerce Login gate
+  if (
+    !allowLoginPage &&
+    (hostname === 'login.bigcommerce.com' ||
+      (/\/login\.php(?:\/|$)/i.test(pathname) && Boolean(selectors.hasPasswordInput)))
+  ) {
+    return {
+      reason: 'BIGCOMMERCE_LOGIN_REQUIRED',
+      platform: 'bigcommerce',
+      detail: truncate(`BigCommerce login required at ${url}`),
+      nextStep: manualNextStep,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Capture DOM/URL snapshot from a Playwright page for gate detection.
+ */
+export async function captureGateSnapshot(page) {
+  return page.evaluate(() => {
+    const has = (sel) => Boolean(document.querySelector(sel));
+    const isVisibleWidget = (el) => {
+      if (!el || el.closest('.grecaptcha-badge')) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const captchaNodes = Array.from(
+      document.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, iframe[src*="hcaptcha.com"], .h-captcha, iframe[src*="recaptcha"], .g-recaptcha'
+      )
+    );
+    const bodyText = (document.body?.innerText || '').trim();
+    const hasStorefrontLandmarks =
+      Boolean(
+        document.querySelector(
+          'header, nav, main, [data-product-form], form[action*="/cart/add"], .productView, .product-form'
+        )
+      ) && bodyText.length >= 1200;
+
+    return {
+      url: window.location.href,
+      title: document.title || '',
+      bodyTextSample: bodyText.slice(0, 600),
+      selectors: {
+        hasChallengeForm: has(
+          'form[action*="/challenge"], #challenge-form, #cf-challenge-running, .cf-challenge-container'
+        ),
+        hasTurnstile: has(
+          'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], .cf-turnstile'
+        ),
+        hasVisibleCaptchaWidget: captchaNodes.some(isVisibleWidget),
+        hasHCaptcha: has(
+          'iframe[src*="hcaptcha.com"], .h-captcha, textarea[name="h-captcha-response"]'
+        ),
+        hasRecaptcha: has(
+          'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]'
+        ),
+        hasCfChallenge: has('#challenge-form, #cf-challenge-running, .cf-challenge-container'),
+        hasShopifyPasswordForm:
+          has(
+            'form[action="/password"], form#login_form[action*="password"], input[name="password"][id="password"]'
+          ) && Boolean(window.Shopify),
+        hasBcPreviewCodeForm: has(
+          'form[action*="preview-code"], input[name="preview_code"], input[name="bc_preview_code"], input[name="guestTkn"]'
+        ),
+        hasPasswordInput: has('input[type="password"]'),
+        hasStorefrontLandmarks,
+      },
+    };
+  });
+}
+
+/**
+ * Fail fast with NEEDS_MANUAL_ACTION (exit code 2) if page is on a login or anti-bot challenge gate.
+ */
+export async function assertNoAuthChallenge(
+  page,
+  { allowLoginPage = false, throwOnBlock = false, onBlocked = null } = {}
+) {
+  const snapshot = await captureGateSnapshot(page);
+  const gate = detectBlockingGateSnapshot({ ...snapshot, allowLoginPage });
+  if (!gate) {
+    return { ok: true, url: snapshot.url };
+  }
+
+  const payload = {
+    status: 'NEEDS_MANUAL_ACTION',
+    ...gate,
+    url: snapshot.url,
+  };
+
+  if (throwOnBlock) {
+    throw new NeedsManualActionError(payload);
+  }
+
+  console.log(JSON.stringify(payload));
+  process.exitCode = 2;
+  if (typeof onBlocked === 'function') {
+    await onBlocked(payload);
+  }
+  process.exit(2);
+}
+
+/**
  * Connect to an existing repo Chrome over CDP with focus-safe guards enabled by default.
  */
 export async function connectFocusSafe(
   cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9333',
-  { allowFocus = process.env.BROWSER_FOCUS === '1' } = {}
+  {
+    allowFocus = process.env.BROWSER_FOCUS === '1',
+    defaultTimeout = Number(process.env.BROWSER_DEFAULT_TIMEOUT) || 0,
+  } = {}
 ) {
   const { chromium } = await loadPlaywrightCore();
   const browser = await chromium.connectOverCDP(cdpUrl);
   const state = { usedDeviceEmulation: false };
   let cleanupFocusGuards = null;
   let cdp = null;
+  let closed = false;
 
   try {
     const ctx = browser.contexts()[0];
@@ -256,6 +493,24 @@ export async function connectFocusSafe(
     if (!allowFocus) {
       cleanupFocusGuards = await applyNoFocusGuards({ browser, ctx, page, cdp, state });
     }
+    if (Number.isFinite(defaultTimeout) && defaultTimeout > 0) {
+      page.setDefaultTimeout(defaultTimeout);
+    }
+
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      if (cleanupFocusGuards) {
+        await cleanupFocusGuards().catch(() => {});
+      }
+      if (cdp && state.usedDeviceEmulation) {
+        await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+      }
+      if (cdp) {
+        await cdp.detach().catch(() => {});
+      }
+      await browser.close().catch(() => {});
+    };
 
     return {
       browser,
@@ -264,18 +519,17 @@ export async function connectFocusSafe(
       cdp,
       setViewport: (spec) => applyViewport(page, cdp, spec, state),
       assertNotMinimized: () => assertNotMinimized(cdp),
-      close: async () => {
-        if (cleanupFocusGuards) {
-          await cleanupFocusGuards().catch(() => {});
-        }
-        if (cdp && state.usedDeviceEmulation) {
-          await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
-        }
-        if (cdp) {
-          await cdp.detach().catch(() => {});
-        }
-        await browser.close().catch(() => {});
-      },
+      assertNoAuthChallenge: (opts = {}) =>
+        assertNoAuthChallenge(page, {
+          ...opts,
+          onBlocked: async (payload) => {
+            if (typeof opts.onBlocked === 'function') {
+              await opts.onBlocked(payload);
+            }
+            await close().catch(() => {});
+          },
+        }),
+      close,
     };
   } catch (err) {
     if (cleanupFocusGuards) {

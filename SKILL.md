@@ -55,56 +55,25 @@ Exit codes: `0` ok, `1` down, failed or unverifiable, `2` bad usage, `3` port he
 6. `BROWSER_TMP_PROFILE=1` gives a clean throwaway profile, only on a free port: a busy
    port exits `3`. Use `BROWSER_CDP_PORT=<free port>` for `start`, `status`, `cdp-url`
    and `stop`; `stop` removes only that session's temp dir.
-7. Never take focus from the user's desktop. Start Chrome only with `chrome.sh`
-   (macOS: `open -g`, then it hands focus back; Linux Wayland: `--ozone-platform=wayland`
-   by default, or `--xvfb` for an isolated Xvfb display). Drive the one existing tab,
-   `contexts()[0].pages()[0]`; never call `bringToFront()`, `setViewportSize()` or
-   `newPage()` on a visible window (`run-cdp-check.mjs` applies focus-safe guards
-   automatically — replacing `setViewportSize` with `Emulation.setDeviceMetricsOverride`,
-   using `Target.createTarget({ background: true })`, enabling
-   `Emulation.setFocusEmulationEnabled`, neutralizing `window.focus`, and guarding
-   `bringToFront()`; pass `--allow-focus` or `BROWSER_FOCUS=1` only when focus is
-   explicitly needed). After a run on macOS, `chrome.sh front` must print the same app
-   as before. Details and measurements:
-   [CDP driver](references/cdp-driver.md#never-steal-the-users-window-focus).
-8. Exit Preview Themes & Clean Session for Live/Production: Because `.browser/profile` is
-   persistent, preview session cookies (e.g., Shopify `preview_theme_id`, Next.js draft mode,
-   CMS preview tokens) remain active across navigations. **Recommended primary method for
-   Live/Production checks:** start an isolated throwaway profile on a free port via
-   `BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=<free-port> .browser/bin/chrome.sh start` so
-   your persistent `.browser/profile` keeps its Shopify/BigCommerce login, storefront password,
-   and `cf_clearance` cookies intact. **Do NOT call blanket `ctx.clearCookies()`** on the
-   persistent `.browser/profile` (or if you must clear preview state there, exit preview via UI
-   or remove only the specific preview cookie). Every Live/Production check MUST still assert
-   the runtime environment is live (e.g., `window.Shopify?.theme?.role === "main"` and no
-   `#PBarNextFrameWrapper`). Hiding preview bars via CSS during Live checks is strictly
-   forbidden.
+7. Never take focus from the user's desktop. Start Chrome only with `chrome.sh` (`open -g` on macOS; `--ozone-platform=wayland` or `--xvfb` on Linux). Drive `contexts()[0].pages()[0]`; never call `bringToFront()`, `setViewportSize()`, or `newPage()` on a visible window (`run-cdp-check.mjs` and `connectFocusSafe` enforce focus-safe CDP overrides automatically unless `--allow-focus` / `BROWSER_FOCUS=1`). Verify macOS focus via `chrome.sh front`; see [CDP driver](references/cdp-driver.md#never-steal-the-users-window-focus).
+8. Exit Preview Themes & Clean Session for Live/Production: Persistent `.browser/profile` keeps preview cookies (`preview_theme_id`, draft tokens). For Live/Production checks, launch an isolated throwaway profile (`BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=<free-port> .browser/bin/chrome.sh start`) so `.browser/profile` keeps its logins/`cf_clearance`. **Never** call blanket `ctx.clearCookies()` on `.browser/profile`. Every Live check MUST assert live runtime (`window.Shopify?.theme?.role === "main"` and no `#PBarNextFrameWrapper`); hiding preview bars via CSS during Live checks is forbidden.
 
 ## Drive it & Evidence Routing
 
-Load [CDP driver](references/cdp-driver.md) when writing the driver code.
-- **Default (`run-cdp-check.mjs`)**: Use `scripts/run-cdp-check.mjs` (supports `--eval <code>` for quick inline interactions and `--check <file.mjs|->` for multi-step flows). It auto-resolves the shared `playwright-core` cache (`~/.cache/repo-browser-session`) and enforces focus-safe guards + fast minimized-window checks automatically.
-- **Standalone Node scripts (`cdp-connect.mjs`)**: Import `connectFocusSafe` from `~/.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs`. Never write raw `chromium.connectOverCDP()` + `setViewportSize`/`newPage`/`bringToFront` loops on a headed window, and never reinstall `playwright-core` into `/tmp` or `scratch/` (if the shared cache is missing, install once via `mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core`).
+Load [CDP driver](references/cdp-driver.md) when writing driver code.
+- **Default (`run-cdp-check.mjs`)**: Run `scripts/run-cdp-check.mjs` (supports `--eval`, `--check <file|->`, `--viewports desktop,mobile`, `--block-3p`, `--expect`, `--inspect`, `--assert-no-overflow`, `--live`, `--timeout <ms>`). Resolves `~/.cache/repo-browser-session`, applies focus-safe guards, and emits one JSON line (`PASS`, `FAIL`, `NEEDS_MANUAL_ACTION`, or `DIRTY_PREVIEW_SESSION`).
+- **Standalone Node (`cdp-connect.mjs`)**: Import `connectFocusSafe` + `assertNoAuthChallenge` from `scripts/cdp-connect.mjs`. Never write raw `connectOverCDP()` + `setViewportSize`/`newPage`/`bringToFront`, and never reinstall `playwright-core` into `/tmp` or `scratch/` (cache once: `mkdir -p ~/.cache/repo-browser-session && pnpm --dir ~/.cache/repo-browser-session add playwright-core`).
+- **Remote Login / CAPTCHA Gate**: Ensure `.browser/` is visible (`BROWSER_HEADLESS=0` or `chrome.sh start --headed`). If `run-cdp-check.mjs` or `assertNoAuthChallenge()` exits `2` (`NEEDS_MANUAL_ACTION`), stop retrying immediately and ask the user to complete login/password/CAPTCHA once in that window.
 
-### Fast Low-Token Runner & Shopify/BigCommerce Remote Flow
-- Prefer `scripts/run-cdp-check.mjs` (in this skill directory) over multi-turn DevTools MCP
-  `take_snapshot` loops: it executes navigation, gates, `--viewports desktop,mobile`,
-  `--block-3p`, inline `--expect` / `--inspect` / `--assert-no-overflow`, `--clip`,
-  `--format jpeg`, `--eval <code>`, custom `--check <file|->` flows, and screenshot
-  capture with focus-safe CDP guards active by default (opt out via `--allow-focus` /
-  `BROWSER_FOCUS=1`), then prints one compact JSON line (`PASS`, `FAIL`,
-  `NEEDS_MANUAL_ACTION`, or `DIRTY_PREVIEW_SESSION`).
-- For remote Shopify/BigCommerce stores behind storefront passwords, Admin login,
-  `preview-code`, or Cloudflare challenges, ensure `.browser/` is in visible (focus-safe)
-  mode (default `BROWSER_HEADLESS=0`; if started `--headless`, run
-  `.browser/bin/chrome.sh start --headed` to switch back while keeping `.browser/profile`),
-  let the user solve login/CAPTCHA once in that window, and re-run. If
-  `run-cdp-check.mjs` exits `2` (`NEEDS_MANUAL_ACTION`), stop retrying immediately and ask
-  the user to complete the manual step in the visible `.browser/` window.
+### Bulk Admin / CMS & Multi-Step Flows
+- **File-first (no repeated `node - <<'EOF'`)**: Save any `>1`-step or bulk script to `<artifact-dir>/scratch/<job>.mjs` (or `--check <file>`) and iterate with `edit_file` instead of re-emitting inline heredocs.
+- **Fail-fast probe timeouts**: Set `page.setDefaultTimeout(6000)` (or `connectFocusSafe(cdpUrl, { defaultTimeout: 6000 })`) when probing Polaris/Shadow DOM/iframe selectors so misses fail in seconds instead of hanging 30s as background tasks.
+- **Auth/challenge guard**: Call `await assertNoAuthChallenge()` after navigations so `challenges/user_verification`, `/login`, or Cloudflare halts immediately with exit code `2`.
+- **Resilient batch contract**: Prefer same-origin `fetch`/GraphQL inside the authenticated `.browser/` session when a clean endpoint/headers are observed; for UI loops, run **1-item pilot -> batch with `try/catch` + 1 retry/item + `checkpoint.json` (idempotent)** so one timeout never aborts the run.
 
 ### Evidence Location Contract (Integration with `/process-task`)
-- **When running inside a task**: MANDATORY to route screenshots directly to `tasks/<TASK_DIR>/evidence/screenshots/r<round>_<ac>_<viewport>.png` (e.g. `r1_ac1_mobile_375.png`, `r1_ac1_desktop_1440.png`) so they integrate into `03_verification_and_handover.md` and are preserved across git/chat context.
-- **When running outside any task (scratch/standalone)**: Save to `.browser/screenshots/`.
+- **Inside a task**: Save screenshots to `tasks/<TASK_DIR>/evidence/screenshots/r<round>_<ac>_<viewport>.png` so they integrate into `03_verification_and_handover.md`.
+- **Standalone/scratch**: Save to `.browser/screenshots/`.
 
 ## New repo — scaffold
 

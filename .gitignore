@@ -1,0 +1,20 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Node / runtime / local browser state
+node_modules/
+.browser/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Internal agent / workspace artifacts
+.gemini/
+.ai/
+tasks/
+scratch/
+tmp/
+checkpoint.json

@@ -1,0 +1,98 @@
+# repo-browser-session
+
+Isolated, focus-safe Chrome session manager and Playwright-Core CDP driver for repository UI verification and browser automation.
+
+Each project gets its own Chrome process, `--user-data-dir` profile, and CDP port under `<repo>/.browser/` so cookies, logins, storage, and tabs never leak between projects or hijack the user's desktop window focus.
+
+## Features
+
+- **Per-repo isolated Chrome (`chrome.sh`)**: Starts, verifies ownership (`PID` + exact `--user-data-dir` + `--remote-debugging-port`), stops, and checks focus (`front` on macOS).
+- **Focus-safe by default**: Uses `--ozone-platform=wayland` (Linux) / `open -g` focus restore (macOS) / `--xvfb` virtual display, and neutralizes Playwright's focus-stealing CDP calls (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> `Target.createTarget({ background: true })`, `bringToFront` -> no-op + `Emulation.setFocusEmulationEnabled`, `window.focus` neutralized).
+- **Low-token CDP runner (`scripts/run-cdp-check.mjs`)**: Single-command navigation, gate detection, multi-viewport layout checks (`--viewports desktop,mobile`), `--assert-no-overflow`, `--block-3p`, `--expect`, `--inspect`, `--live` preview-session enforcement, `--eval`, `--check <file|->`, and screenshot capture returning one compact JSON line.
+- **Shared driver helper (`scripts/cdp-connect.mjs`)**: Exports `connectFocusSafe` (with optional `defaultTimeout` and `assertNoAuthChallenge()`) so standalone scripts share the same focus-safe guards and `NEEDS_MANUAL_ACTION` (exit code `2`) challenge detection.
+- **Throwaway Live sessions (`BROWSER_TMP_PROFILE=1`)**: Tests Live/Production environments on a clean temp profile without wiping persistent logins or `cf_clearance` in `.browser/profile`.
+
+## Prerequisites
+
+- **Node.js** `>= 20` (tested on Node `v24.13.0`)
+- **Google Chrome / Chromium** installed on macOS or Linux
+- **Shared `playwright-core` cache** (installed once, no Chromium download needed):
+
+```bash
+mkdir -p ~/.cache/repo-browser-session
+pnpm --dir ~/.cache/repo-browser-session add playwright-core
+```
+
+## Quick Start
+
+### 1. Scaffold `.browser/` in a target git repository
+
+```bash
+scripts/scaffold-browser-session.sh /path/to/repo --port 9401 --url http://127.0.0.1:4100/
+```
+
+### 2. Start & verify the repo's Chrome session
+
+```bash
+.browser/bin/chrome.sh start      # visible focus-safe window (default)
+.browser/bin/chrome.sh status     # verifies process owns this repo's profile + port
+.browser/bin/chrome.sh cdp-url    # prints http://127.0.0.1:<port>
+.browser/bin/chrome.sh stop       # graceful stop for this repo only
+```
+
+Use `--headless` (`BROWSER_HEADLESS=1`) for headless runs, or `--xvfb` (`BROWSER_XVFB=1`, Linux) for full non-headless rendering inside an isolated `Xvfb` display.
+
+### 3. Run checks via `run-cdp-check.mjs`
+
+```bash
+node scripts/run-cdp-check.mjs \
+  --cdp http://127.0.0.1:9401 \
+  --url http://127.0.0.1:4100/ \
+  --viewports desktop,mobile \
+  --assert-no-overflow \
+  --screenshot check.jpg --format jpeg --quality 80
+```
+
+### 4. Standalone Node scripts (`connectFocusSafe`)
+
+See [references/cdp-driver.md](references/cdp-driver.md) for `connectFocusSafe`, `assertNoAuthChallenge()`, fail-fast probe timeouts (`defaultTimeout: 6000`), and resilient bulk-update patterns.
+
+## Exit Codes
+
+| Script | Code | Meaning |
+|---|---|---|
+| `chrome.sh` | `0` | Running / ok |
+| `chrome.sh` | `1` | Down, failed, or ownership unverifiable |
+| `chrome.sh` | `2` | Invalid usage |
+| `chrome.sh` | `3` | Port held by another process |
+| `run-cdp-check.mjs` / `assertNoAuthChallenge` | `0` | `PASS` |
+| `run-cdp-check.mjs` | `1` | `FAIL` (console/page/HTTP error, failed expect, overflow) |
+| `run-cdp-check.mjs` / `assertNoAuthChallenge` | `2` | `NEEDS_MANUAL_ACTION` (login, password, preview code, CAPTCHA/challenge) |
+| `run-cdp-check.mjs` | `3` | `DIRTY_PREVIEW_SESSION` (`--live` detected preview theme or preview cookies) |
+
+## Repository Structure
+
+```text
+.
+├── SKILL.md                          # Agent skill instructions (<= 120 lines)
+├── agents/openai.yaml                # Agent UI metadata
+├── references/cdp-driver.md          # Driver patterns, focus measurements & bulk patterns
+├── scripts/
+│   ├── cdp-connect.mjs               # Shared connectFocusSafe + assertNoAuthChallenge
+│   ├── run-cdp-check.mjs             # Low-token CLI runner
+│   ├── scaffold-browser-session.sh   # Per-repo .browser/ scaffolder
+│   └── sync-all-chrome-sh.sh         # Sync .browser/bin/chrome.sh across repos
+└── tests/
+    └── cdp-helpers.test.mjs          # Unit tests (node --test)
+```
+
+## Verification & Tests
+
+```bash
+node --test tests/*.test.mjs
+bash -n scripts/scaffold-browser-session.sh scripts/sync-all-chrome-sh.sh
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -47,18 +47,25 @@ node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
 
 ## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
 
-When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session`, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), and cleans up on `close()`:
+When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session`, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), supports `{ defaultTimeout }` (`page.setDefaultTimeout`), exposes `assertNoAuthChallenge()` (exits `2` with `NEEDS_MANUAL_ACTION` on login/CAPTCHA/challenge pages), and cleans up on `close()`:
 
 ```js
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { connectFocusSafe } from '/home/wgt-dev/.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs';
+import { pathToFileURL } from 'node:url';
+
+const { connectFocusSafe } = await import(
+  pathToFileURL(path.join(os.homedir(), '.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs')).href
+);
 
 const cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9333';
 const appUrl = process.env.APP_URL || 'http://127.0.0.1:4100/';
 const errors = [];
 
-const { page, setViewport, assertNotMinimized, close } = await connectFocusSafe(cdpUrl);
+const { page, setViewport, assertNotMinimized, assertNoAuthChallenge, close } = await connectFocusSafe(cdpUrl, {
+  defaultTimeout: 6000,
+});
 try {
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('requestfailed', (r) => errors.push(`${r.method()} ${r.url()} ${r.failure()?.errorText}`));
@@ -68,7 +75,8 @@ try {
   fs.mkdirSync(evidenceDir, { recursive: true });
 
   await setViewport('desktop');
-  await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
+  await page.goto(appUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  await assertNoAuthChallenge();
   await page.getByRole('button', { name: 'Save' }).click();
   await page.waitForSelector('[data-testid="saved"]', { timeout: 5000 });
   await assertNotMinimized();
@@ -216,3 +224,58 @@ pause flag only after proving the network is back.
 - File downloads and permissions belong to the profile; do not clear them to "reset".
 - Timeouts: 5s for UI assertions is plenty on a local build; a longer wait usually
   hides a real failure.
+
+## 4. Bulk Admin / CMS Updates & Fail-Fast Patterns
+
+For Shopify Admin, CMS data updates, or any flow with `>1` interaction step:
+
+1. **File-first (never loop inline `node - <<'EOF'`)**: Save the script to `<artifact-dir>/scratch/<job>.mjs` (or pass `--check <file>`) and refine with `edit_file`. Re-sending heredocs burns tokens and turns selector misses into noisy retries.
+2. **Fail-fast probe timeout (`6000ms`)**: Playwright's default `30s` action timeout causes selector probes (Polaris Web Components like `s-quick-text-field`, Shadow DOM, Theme Editor iframes) to exceed shell wait limits and turn into background tasks. Pass `{ defaultTimeout: 6000 }` to `connectFocusSafe` (and explicit `timeout: 15000` only on slow `page.goto` calls).
+3. **Challenge/login guard**: Always call `await assertNoAuthChallenge()` right after `page.goto()` (and after redirects/saves). On `challenges/user_verification`, `/login`, or Cloudflare, it prints `NEEDS_MANUAL_ACTION`, detaches cleanly, and exits `2` so the agent stops and asks the user to verify once in the visible `.browser/` window.
+4. **Prefer same-origin `fetch`/GraphQL when observable**: When the `.browser/` session is already authenticated and the admin UI uses a clean same-origin GraphQL/REST endpoint (observable via DevTools Network), executing `await page.evaluate(...)` `fetch()` calls in batches is ~10–20x faster and far less brittle than clicking Polaris forms.
+5. **Resilient UI batch contract (Pilot -> Try/Catch + Retry -> Checkpoint)**: When UI clicks are required:
+   - Run **1 item first (pilot)** to verify selectors and save confirmation before looping.
+   - Persist progress in `checkpoint.json` (skip already-completed IDs on rerun so batches are idempotent).
+   - Wrap each item in `try/catch` with `1` retry so a single transient `page.goto` or save timeout never aborts the entire batch.
+
+```js
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const { connectFocusSafe } = await import(
+  pathToFileURL(path.join(os.homedir(), '.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs')).href
+);
+
+const CHECKPOINT_PATH = path.resolve('checkpoint.json');
+const done = new Set(fs.existsSync(CHECKPOINT_PATH) ? JSON.parse(fs.readFileSync(CHECKPOINT_PATH, 'utf8')) : []);
+const items = []; // load target IDs/URLs; test with items.slice(0, 1) as pilot first
+
+const { page, assertNoAuthChallenge, close } = await connectFocusSafe(process.env.CDP_URL || 'http://127.0.0.1:9333', {
+  defaultTimeout: 6000,
+});
+
+try {
+  for (const item of items) {
+    if (done.has(item.id)) continue;
+    let saved = false;
+    for (let attempt = 1; attempt <= 2 && !saved; attempt += 1) {
+      try {
+        await page.goto(item.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+        await assertNoAuthChallenge();
+        // ... perform idempotent edit + Save + assert saved state ...
+        done.add(item.id);
+        fs.writeFileSync(CHECKPOINT_PATH, JSON.stringify([...done], null, 2));
+        saved = true;
+      } catch (err) {
+        if (err?.code === 'NEEDS_MANUAL_ACTION' || attempt === 2) {
+          console.error(`ITEM_FAIL id=${item.id} attempt=${attempt}: ${err.message}`);
+        }
+      }
+    }
+  }
+} finally {
+  await close();
+}
+```
