@@ -16,6 +16,7 @@ import {
   applyNoFocusGuards,
   assertNotMinimized,
   connectFocusSafe,
+  resolveSkillDir,
   resolveCdpUrl,
   selectPrimaryPage,
   connectOverCdpSafe,
@@ -34,6 +35,7 @@ export {
   applyNoFocusGuards,
   assertNotMinimized,
   connectFocusSafe,
+  resolveSkillDir,
   resolveCdpUrl,
   selectPrimaryPage,
   connectOverCdpSafe,
@@ -339,6 +341,11 @@ function parseCliArgs(argv) {
 }
 
 function resolveEvidenceDir() {
+  const customDir = process.env.BROWSER_SCREENSHOT_DIR || process.env.EVIDENCE_DIR;
+  if (customDir) {
+    fs.mkdirSync(customDir, { recursive: true });
+    return customDir;
+  }
   if (process.env.TASK_DIR) {
     const dir = path.join('tasks', process.env.TASK_DIR, 'evidence', 'screenshots');
     fs.mkdirSync(dir, { recursive: true });

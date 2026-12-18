@@ -101,7 +101,7 @@ while IFS= read -r -d '' f; do
   fi
 done < <(
   find "${ROOTS[@]}" -maxdepth 6 \
-    \( -name node_modules -o -name .git -o -name vendor -o -name profile -o -name .cache -o -name .local -o -name .gemini -o -name .Trash \) -prune \
+    \( -name node_modules -o -name .git -o -name vendor -o -name profile -o -name .cache -o -name .local -o -name .gemini -o -name .claude -o -name .codex -o -name .agents -o -name .Trash \) -prune \
     -o -type f -path "*/.browser/bin/chrome.sh" -print0 2>/dev/null | sort -z
 )
 

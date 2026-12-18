@@ -65,14 +65,14 @@ Load [CDP driver](references/cdp-driver.md) when writing driver code.
 - **Remote Login / CAPTCHA Gate**: Ensure `.browser/` is visible (`BROWSER_HEADLESS=0` or `chrome.sh start --headed`). If `run-cdp-check.mjs` or `assertNoAuthChallenge()` exits `2` (`NEEDS_MANUAL_ACTION`), stop retrying immediately and ask the user to complete login/password/CAPTCHA once in that window.
 
 ### Bulk Admin / CMS & Multi-Step Flows
-- **File-first (no repeated `node - <<'EOF'`)**: Save any `>1`-step or bulk script to `<artifact-dir>/scratch/<job>.mjs` (or `--check <file>`) and iterate with `edit_file` instead of re-emitting inline heredocs.
+- **File-first (no repeated `node - <<'EOF'`)**: Save any `>1`-step or bulk script to `.browser/scratch/<job>.mjs` (auto-gitignored) or `$TMPDIR/<job>.mjs` (or `--check <file>`) and patch in place instead of re-emitting inline heredocs.
 - **Fail-fast probe timeouts**: Set `page.setDefaultTimeout(6000)` (or `connectFocusSafe(cdpUrl, { defaultTimeout: 6000 })`) when probing Polaris/Shadow DOM/iframe selectors so misses fail in seconds instead of hanging 30s as background tasks.
 - **Auth/challenge guard**: Call `await assertNoAuthChallenge({ throwOnBlock: true })` inside `runBatch` (or `await assertNoAuthChallenge()` in scripts) so `challenges/user_verification`, `/login`, or Cloudflare halts immediately with exit code `2`.
 - **Resilient paced batch (`runBatch`)**: Import `runBatch` from `scripts/cdp-connect.mjs` (`pilot: true` for 1 item first, `checkpoint.json`, `try/catch` + 1 retry, 1-line JSON summary). When a clean same-origin `fetch`/GraphQL endpoint is observed during the pilot Save, replay the remaining items via paced `fetch` inside the authenticated tab. **Keep `concurrency: 1` with `delayMs`/`jitterMs` (default `500ms + 0–400ms` jitter)** — never burst mutations without delay, or Google/Chrome/Cloudflare/Shopify Admin will trigger `429` or `user_verification` blocks.
 
-### Evidence Location Contract (Integration with `/process-task`)
-- **Inside a task**: Save screenshots to `tasks/<TASK_DIR>/evidence/screenshots/r<round>_<ac>_<viewport>.png` so they integrate into `03_verification_and_handover.md`.
-- **Standalone/scratch**: Save to `.browser/screenshots/`.
+### Evidence & Scratch Location
+- **Default**: Save screenshots to `.browser/screenshots/` (or override via `BROWSER_SCREENSHOT_DIR`).
+- **Task-folder convention** (when `tasks/<TASK_DIR>/` is used): Screenshots route automatically to `tasks/<TASK_DIR>/evidence/screenshots/` (`TASK_DIR` env or single task dir).
 
 ## New repo — scaffold
 

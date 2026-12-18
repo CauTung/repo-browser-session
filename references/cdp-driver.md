@@ -22,8 +22,10 @@ Prefer `scripts/run-cdp-check.mjs` (in this skill's `scripts/` folder) over ad-h
 Example invocations:
 
 ```bash
-# Omit --cdp when running inside a repo with .browser/config.env (auto-detected), or pass CDP_URL/--cdp
-SKILL_DIR="${REPO_BROWSER_SKILL_DIR:-$HOME/.gemini/config/skills/repo-browser-session}"
+# Auto-locate skill dir (Gemini default -> Claude -> Codex -> .agents; or set REPO_BROWSER_SKILL_DIR)
+for d in "$REPO_BROWSER_SKILL_DIR" .gemini/skills/repo-browser-session .claude/skills/repo-browser-session .codex/skills/repo-browser-session .agents/skills/repo-browser-session "$HOME/.gemini/config/skills/repo-browser-session" "$HOME/.gemini/antigravity/skills/repo-browser-session" "$HOME/.claude/skills/repo-browser-session" "$HOME/.codex/skills/repo-browser-session" "$HOME/.agents/skills/repo-browser-session"; do
+  [ -n "$d" ] && [ -f "$d/scripts/run-cdp-check.mjs" ] && { SKILL_DIR="$d"; break; }
+done
 
 # Multi-viewport + inline selector assertions + no-overflow + 3P script blocker + compact JPEG
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
@@ -60,7 +62,14 @@ import { pathToFileURL } from 'node:url';
 
 const skillDir = [
   process.env.REPO_BROWSER_SKILL_DIR,
+  '.gemini/skills/repo-browser-session',
+  '.claude/skills/repo-browser-session',
+  '.codex/skills/repo-browser-session',
+  '.agents/skills/repo-browser-session',
   path.join(os.homedir(), '.gemini/config/skills/repo-browser-session'),
+  path.join(os.homedir(), '.gemini/antigravity/skills/repo-browser-session'),
+  path.join(os.homedir(), '.claude/skills/repo-browser-session'),
+  path.join(os.homedir(), '.codex/skills/repo-browser-session'),
   path.join(os.homedir(), '.agents/skills/repo-browser-session'),
 ].find((d) => d && fs.existsSync(path.join(d, 'scripts/cdp-connect.mjs')));
 
@@ -237,7 +246,7 @@ pause flag only after proving the network is back.
 
 For Shopify Admin, CMS data updates, or any flow with `>1` interaction step:
 
-1. **File-first (never loop inline `node - <<'EOF'`)**: Save the script to `<artifact-dir>/scratch/<job>.mjs` (or pass `--check <file>`) and refine with `edit_file`. Re-sending heredocs burns tokens and turns selector misses into noisy retries.
+1. **File-first (never loop inline `node - <<'EOF'`)**: Save the script to `.browser/scratch/<job>.mjs` (auto-gitignored) or `$TMPDIR/<job>.mjs` (or pass `--check <file>`) and patch it in place. Re-sending heredocs burns tokens and turns selector misses into noisy retries.
 2. **Fail-fast probe timeout (`6000ms`)**: Playwright's default `30s` action timeout causes selector probes (Polaris Web Components like `s-quick-text-field`, Shadow DOM, Theme Editor iframes) to exceed shell wait limits and turn into background tasks. Pass `{ defaultTimeout: 6000 }` to `connectFocusSafe` (and explicit `timeout: 15000` only on slow `page.goto` calls).
 3. **Challenge/login guard**: Use `await assertNoAuthChallenge({ throwOnBlock: true })` inside `runBatch` (or `await assertNoAuthChallenge()` in standalone scripts) right after navigations. On `challenges/user_verification`, `/login`, or Cloudflare, it halts immediately with `NEEDS_MANUAL_ACTION` (exit `2`) while preserving completed checkpoint items.
 4. **Pilot Capture → Paced Same-Origin `fetch`/GraphQL Replay**: For 10–100+ identical updates, intercept 1 real UI Save (`page.on('request', ...)` during pilot #1) to capture the verified same-origin URL, headers, and payload shape, then replay the remaining records via `page.evaluate(() => fetch(...))` inside `runBatch()`.
@@ -251,7 +260,14 @@ import { pathToFileURL } from 'node:url';
 
 const skillDir = [
   process.env.REPO_BROWSER_SKILL_DIR,
+  '.gemini/skills/repo-browser-session',
+  '.claude/skills/repo-browser-session',
+  '.codex/skills/repo-browser-session',
+  '.agents/skills/repo-browser-session',
   path.join(os.homedir(), '.gemini/config/skills/repo-browser-session'),
+  path.join(os.homedir(), '.gemini/antigravity/skills/repo-browser-session'),
+  path.join(os.homedir(), '.claude/skills/repo-browser-session'),
+  path.join(os.homedir(), '.codex/skills/repo-browser-session'),
   path.join(os.homedir(), '.agents/skills/repo-browser-session'),
 ].find((d) => d && fs.existsSync(path.join(d, 'scripts/cdp-connect.mjs')));
 

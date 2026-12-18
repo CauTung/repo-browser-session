@@ -13,6 +13,8 @@ pnpm-debug.log*
 
 # Internal agent / workspace artifacts
 .gemini/
+.claude/
+.codex/
 .ai/
 tasks/
 scratch/

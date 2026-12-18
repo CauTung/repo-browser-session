@@ -25,6 +25,26 @@ pnpm --dir ~/.cache/repo-browser-session add playwright-core
 
 ## Quick Start
 
+### Install as a Skill (Gemini default, plus Claude Code / Codex / Universal)
+
+Works out of the box with any Agent Skills-compatible CLI/IDE:
+
+```bash
+# Gemini / Antigravity (default)
+ln -sfn /path/to/repo-browser-session ~/.gemini/config/skills/repo-browser-session
+
+# Claude Code
+ln -sfn /path/to/repo-browser-session ~/.claude/skills/repo-browser-session
+
+# Codex CLI
+ln -sfn /path/to/repo-browser-session ~/.codex/skills/repo-browser-session
+
+# Universal (.agents/skills)
+ln -sfn /path/to/repo-browser-session ~/.agents/skills/repo-browser-session
+```
+
+Or set `REPO_BROWSER_SKILL_DIR=/path/to/repo-browser-session` explicitly.
+
 ### 1. Scaffold `.browser/` in a target git repository
 
 ```bash

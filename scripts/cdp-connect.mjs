@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const guardedPages = new WeakSet();
 const guardedContexts = new WeakSet();
@@ -28,6 +28,31 @@ export class NeedsManualActionError extends Error {
     this.gate = payload;
     this.url = payload?.url || '';
   }
+}
+
+/**
+ * Resolve the repo-browser-session skill root across Gemini/Antigravity (default),
+ * Claude Code, Codex CLI, and generic .agents/skills installations.
+ */
+export function resolveSkillDir(cwd = process.cwd(), home = os.homedir()) {
+  const candidates = [
+    process.env.REPO_BROWSER_SKILL_DIR,
+    path.join(cwd, '.gemini', 'skills', 'repo-browser-session'),
+    path.join(cwd, '.claude', 'skills', 'repo-browser-session'),
+    path.join(cwd, '.codex', 'skills', 'repo-browser-session'),
+    path.join(cwd, '.agents', 'skills', 'repo-browser-session'),
+    path.join(home, '.gemini', 'config', 'skills', 'repo-browser-session'),
+    path.join(home, '.gemini', 'antigravity', 'skills', 'repo-browser-session'),
+    path.join(home, '.claude', 'skills', 'repo-browser-session'),
+    path.join(home, '.codex', 'skills', 'repo-browser-session'),
+    path.join(home, '.agents', 'skills', 'repo-browser-session'),
+  ];
+  for (const dir of candidates) {
+    if (dir && fs.existsSync(path.join(dir, 'scripts', 'cdp-connect.mjs'))) {
+      return dir;
+    }
+  }
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 }
 
 /**

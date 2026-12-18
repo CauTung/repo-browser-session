@@ -617,6 +617,7 @@ cat > "$B/.gitignore" <<'GI'
 profile/
 logs/
 screenshots/
+scratch/
 GI
 
 NAME="$(basename "$(cd "$REPO" && pwd)")"

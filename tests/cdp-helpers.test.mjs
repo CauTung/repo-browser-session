@@ -10,6 +10,7 @@ import {
   detectBlockingGateSnapshot,
   NeedsManualActionError,
   resolveCdpUrl,
+  resolveSkillDir,
   runBatch,
   selectPrimaryPage,
 } from '../scripts/cdp-connect.mjs';
@@ -314,5 +315,45 @@ test('runBatch supports pilot mode, checkpoint resume, 429 retry, and challenge 
   } finally {
     process.exitCode = prevExitCode;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveSkillDir supports Gemini default, Claude, Codex, .agents, and REPO_BROWSER_SKILL_DIR', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-skilldir-'));
+  const prevEnv = process.env.REPO_BROWSER_SKILL_DIR;
+  const makeSkill = (root) => {
+    fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'scripts', 'cdp-connect.mjs'), '// ok\n');
+  };
+
+  try {
+    delete process.env.REPO_BROWSER_SKILL_DIR;
+    const fakeHome = path.join(tmp, 'home');
+    const fakeCwd = path.join(tmp, 'repo');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(fakeCwd, { recursive: true });
+
+    const claudeSkill = path.join(fakeHome, '.claude', 'skills', 'repo-browser-session');
+    makeSkill(claudeSkill);
+    assert.equal(resolveSkillDir(fakeCwd, fakeHome), claudeSkill);
+
+    const codexSkill = path.join(fakeHome, '.codex', 'skills', 'repo-browser-session');
+    makeSkill(codexSkill);
+    // .claude precedes .codex when Gemini is absent; removing .claude falls through to .codex
+    fs.rmSync(claudeSkill, { recursive: true, force: true });
+    assert.equal(resolveSkillDir(fakeCwd, fakeHome), codexSkill);
+
+    const geminiSkill = path.join(fakeHome, '.gemini', 'config', 'skills', 'repo-browser-session');
+    makeSkill(geminiSkill);
+    assert.equal(resolveSkillDir(fakeCwd, fakeHome), geminiSkill);
+
+    const customSkill = path.join(tmp, 'custom-skill');
+    makeSkill(customSkill);
+    process.env.REPO_BROWSER_SKILL_DIR = customSkill;
+    assert.equal(resolveSkillDir(fakeCwd, fakeHome), customSkill);
+  } finally {
+    if (prevEnv === undefined) delete process.env.REPO_BROWSER_SKILL_DIR;
+    else process.env.REPO_BROWSER_SKILL_DIR = prevEnv;
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
