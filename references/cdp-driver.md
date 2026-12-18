@@ -22,32 +22,35 @@ Prefer `scripts/run-cdp-check.mjs` (in this skill's `scripts/` folder) over ad-h
 Example invocations:
 
 ```bash
+# Omit --cdp when running inside a repo with .browser/config.env (auto-detected), or pass CDP_URL/--cdp
+SKILL_DIR="${REPO_BROWSER_SKILL_DIR:-$HOME/.gemini/config/skills/repo-browser-session}"
+
 # Multi-viewport + inline selector assertions + no-overflow + 3P script blocker + compact JPEG
-node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
-  --cdp http://127.0.0.1:9333 --url https://store.example.com/products/demo \
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url https://store.example.com/products/demo \
   --viewports desktop,mobile --assert-no-overflow --block-3p \
   --expect 'form[action*="/cart/add"]' --inspect '.product__title' \
   --screenshot r1_ac1.jpg --format jpeg --quality 80
 
 # Quick inline interaction + screenshot without writing a separate script
-node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
-  --cdp http://127.0.0.1:9333 --url http://127.0.0.1:9292/products/demo \
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url http://127.0.0.1:9292/products/demo \
   --eval "await page.click('button[name=add]'); await page.waitForSelector('.cart-drawer.is-open'); return { ok: true };" \
   --viewports desktop,mobile --screenshot r1_atc.png
 
 # Live/Production gate on a clean throwaway session (keeps .browser/profile logins intact)
 BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=9499 .browser/bin/chrome.sh start
-node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --cdp http://127.0.0.1:9499 --url https://store.example.com/ --live --clip '.site-header' --screenshot r1_live_header.png
 
 # Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, args })
-node ~/.gemini/config/skills/repo-browser-session/scripts/run-cdp-check.mjs \
-  --cdp http://127.0.0.1:9333 --url https://store.example.com/products/demo --check ./tmp/atc-flow.mjs
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url https://store.example.com/products/demo --check ./tmp/atc-flow.mjs
 ```
 
 ## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
 
-When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session`, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), supports `{ defaultTimeout }` (`page.setDefaultTimeout`), exposes `assertNoAuthChallenge()` (exits `2` with `NEEDS_MANUAL_ACTION` on login/CAPTCHA/challenge pages), and cleans up on `close()`:
+When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session` (or `REPO_BROWSER_CACHE_DIR`), auto-reads `<cwd>/.browser/config.env` when `cdpUrl` is omitted, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), supports `{ defaultTimeout }` (`page.setDefaultTimeout`), exposes `assertNoAuthChallenge()` (exits `2` with `NEEDS_MANUAL_ACTION` on login/CAPTCHA/challenge pages), and cleans up on `close()`:
 
 ```js
 import fs from 'node:fs';
@@ -55,15 +58,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const skillDir = [
+  process.env.REPO_BROWSER_SKILL_DIR,
+  path.join(os.homedir(), '.gemini/config/skills/repo-browser-session'),
+  path.join(os.homedir(), '.agents/skills/repo-browser-session'),
+].find((d) => d && fs.existsSync(path.join(d, 'scripts/cdp-connect.mjs')));
+
 const { connectFocusSafe } = await import(
-  pathToFileURL(path.join(os.homedir(), '.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs')).href
+  pathToFileURL(path.join(skillDir, 'scripts/cdp-connect.mjs')).href
 );
 
-const cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9333';
 const appUrl = process.env.APP_URL || 'http://127.0.0.1:4100/';
 const errors = [];
 
-const { page, setViewport, assertNotMinimized, assertNoAuthChallenge, close } = await connectFocusSafe(cdpUrl, {
+const { page, setViewport, assertNotMinimized, assertNoAuthChallenge, close } = await connectFocusSafe('', {
   defaultTimeout: 6000,
 });
 try {
@@ -244,15 +252,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+const skillDir = [
+  process.env.REPO_BROWSER_SKILL_DIR,
+  path.join(os.homedir(), '.gemini/config/skills/repo-browser-session'),
+  path.join(os.homedir(), '.agents/skills/repo-browser-session'),
+].find((d) => d && fs.existsSync(path.join(d, 'scripts/cdp-connect.mjs')));
+
 const { connectFocusSafe } = await import(
-  pathToFileURL(path.join(os.homedir(), '.gemini/config/skills/repo-browser-session/scripts/cdp-connect.mjs')).href
+  pathToFileURL(path.join(skillDir, 'scripts/cdp-connect.mjs')).href
 );
 
 const CHECKPOINT_PATH = path.resolve('checkpoint.json');
 const done = new Set(fs.existsSync(CHECKPOINT_PATH) ? JSON.parse(fs.readFileSync(CHECKPOINT_PATH, 'utf8')) : []);
 const items = []; // load target IDs/URLs; test with items.slice(0, 1) as pilot first
 
-const { page, assertNoAuthChallenge, close } = await connectFocusSafe(process.env.CDP_URL || 'http://127.0.0.1:9333', {
+const { page, assertNoAuthChallenge, close } = await connectFocusSafe('', {
   defaultTimeout: 6000,
 });
 

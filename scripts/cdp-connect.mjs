@@ -3,6 +3,7 @@
  * Resolves playwright-core from the shared cache (~/.cache/repo-browser-session),
  * connects over CDP, and prevents headed Chrome windows from stealing OS focus.
  */
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -30,7 +31,72 @@ export class NeedsManualActionError extends Error {
 }
 
 /**
- * Resolve playwright-core from cwd ancestors, NODE_PATH, or shared cache.
+ * Resolve CDP endpoint URL from explicit arg, env vars, or <cwd>/.browser/config.env.
+ */
+export function resolveCdpUrl(explicitUrl = '', cwd = process.cwd()) {
+  if (explicitUrl) return explicitUrl;
+  if (process.env.CDP_URL) return process.env.CDP_URL;
+  const envPort = Number(process.env.BROWSER_CDP_PORT || '');
+  if (Number.isInteger(envPort) && envPort > 0) {
+    return `http://127.0.0.1:${envPort}`;
+  }
+  const configPath = path.join(cwd, '.browser', 'config.env');
+  if (fs.existsSync(configPath)) {
+    try {
+      const raw = fs.readFileSync(configPath, 'utf8');
+      const cdpMatch = /^\s*BROWSER_CDP_PORT\s*=\s*["']?(\d+)["']?/m.exec(raw);
+      const portMatch = /^\s*BROWSER_PORT\s*=\s*["']?(\d+)["']?/m.exec(raw);
+      const port = Number((cdpMatch || portMatch)?.[1] || '');
+      if (Number.isInteger(port) && port > 0) {
+        return `http://127.0.0.1:${port}`;
+      }
+    } catch {
+      // ignore unreadable config.env and fall back
+    }
+  }
+  return 'http://127.0.0.1:9333';
+}
+
+/**
+ * Pick the primary usable tab (skipping closed, devtools://, chrome://, and extension tabs).
+ */
+export async function selectPrimaryPage(browser, ctx, { allowFocus = false } = {}) {
+  const existing = ctx.pages().find((p) => {
+    try {
+      if (p.isClosed()) return false;
+      const u = p.url();
+      return (
+        !u.startsWith('devtools://') &&
+        !u.startsWith('chrome-extension://') &&
+        !u.startsWith('chrome://')
+      );
+    } catch {
+      return false;
+    }
+  });
+  if (existing) return existing;
+  return allowFocus ? ctx.newPage() : createBackgroundPage(browser, ctx);
+}
+
+/**
+ * Connect over CDP with an actionable message when Chrome is not running.
+ */
+export async function connectOverCdpSafe(chromium, cdpUrl) {
+  try {
+    return await chromium.connectOverCDP(cdpUrl);
+  } catch (err) {
+    const msg = err?.message || String(err);
+    if (/ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|fetch failed/i.test(msg)) {
+      throw new Error(
+        `Cannot connect to Chrome CDP at ${cdpUrl} (${msg}). Start the repo Chrome first via ".browser/bin/chrome.sh start" or pass CDP_URL/--cdp.`
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * Resolve playwright-core from cwd ancestors, NODE_PATH, REPO_BROWSER_CACHE_DIR, or shared cache.
  */
 export async function loadPlaywrightCore() {
   const searchPaths = [];
@@ -45,6 +111,9 @@ export async function loadPlaywrightCore() {
     for (const p of process.env.NODE_PATH.split(path.delimiter)) {
       if (p) searchPaths.push(p);
     }
+  }
+  if (process.env.REPO_BROWSER_CACHE_DIR) {
+    searchPaths.push(path.join(process.env.REPO_BROWSER_CACHE_DIR, 'node_modules'));
   }
   const home = os.homedir();
   searchPaths.push(
@@ -375,61 +444,75 @@ export function detectBlockingGateSnapshot({
  * Capture DOM/URL snapshot from a Playwright page for gate detection.
  */
 export async function captureGateSnapshot(page) {
-  return page.evaluate(() => {
-    const has = (sel) => Boolean(document.querySelector(sel));
-    const isVisibleWidget = (el) => {
-      if (!el || el.closest('.grecaptcha-badge')) return false;
-      const st = window.getComputedStyle(el);
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
-        return false;
-      }
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    };
-    const captchaNodes = Array.from(
-      document.querySelectorAll(
-        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, iframe[src*="hcaptcha.com"], .h-captcha, iframe[src*="recaptcha"], .g-recaptcha'
-      )
-    );
-    const bodyText = (document.body?.innerText || '').trim();
-    const hasStorefrontLandmarks =
-      Boolean(
-        document.querySelector(
-          'header, nav, main, [data-product-form], form[action*="/cart/add"], .productView, .product-form'
-        )
-      ) && bodyText.length >= 1200;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await page.evaluate(() => {
+        const has = (sel) => Boolean(document.querySelector(sel));
+        const isVisibleWidget = (el) => {
+          if (!el || el.closest('.grecaptcha-badge')) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+            return false;
+          }
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const captchaNodes = Array.from(
+          document.querySelectorAll(
+            'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, iframe[src*="hcaptcha.com"], .h-captcha, iframe[src*="recaptcha"], .g-recaptcha'
+          )
+        );
+        const bodyText = (document.body?.innerText || '').trim();
+        const hasStorefrontLandmarks =
+          Boolean(
+            document.querySelector(
+              'header, nav, main, [data-product-form], form[action*="/cart/add"], .productView, .product-form'
+            )
+          ) && bodyText.length >= 1200;
 
-    return {
-      url: window.location.href,
-      title: document.title || '',
-      bodyTextSample: bodyText.slice(0, 600),
-      selectors: {
-        hasChallengeForm: has(
-          'form[action*="/challenge"], #challenge-form, #cf-challenge-running, .cf-challenge-container'
-        ),
-        hasTurnstile: has(
-          'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], .cf-turnstile'
-        ),
-        hasVisibleCaptchaWidget: captchaNodes.some(isVisibleWidget),
-        hasHCaptcha: has(
-          'iframe[src*="hcaptcha.com"], .h-captcha, textarea[name="h-captcha-response"]'
-        ),
-        hasRecaptcha: has(
-          'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]'
-        ),
-        hasCfChallenge: has('#challenge-form, #cf-challenge-running, .cf-challenge-container'),
-        hasShopifyPasswordForm:
-          has(
-            'form[action="/password"], form#login_form[action*="password"], input[name="password"][id="password"]'
-          ) && Boolean(window.Shopify),
-        hasBcPreviewCodeForm: has(
-          'form[action*="preview-code"], input[name="preview_code"], input[name="bc_preview_code"], input[name="guestTkn"]'
-        ),
-        hasPasswordInput: has('input[type="password"]'),
-        hasStorefrontLandmarks,
-      },
-    };
-  });
+        return {
+          url: window.location.href,
+          title: document.title || '',
+          bodyTextSample: bodyText.slice(0, 600),
+          selectors: {
+            hasChallengeForm: has(
+              'form[action*="/challenge"], #challenge-form, #cf-challenge-running, .cf-challenge-container'
+            ),
+            hasTurnstile: has(
+              'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], .cf-turnstile'
+            ),
+            hasVisibleCaptchaWidget: captchaNodes.some(isVisibleWidget),
+            hasHCaptcha: has(
+              'iframe[src*="hcaptcha.com"], .h-captcha, textarea[name="h-captcha-response"]'
+            ),
+            hasRecaptcha: has(
+              'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]'
+            ),
+            hasCfChallenge: has('#challenge-form, #cf-challenge-running, .cf-challenge-container'),
+            hasShopifyPasswordForm:
+              has(
+                'form[action="/password"], form#login_form[action*="password"], input[name="password"][id="password"]'
+              ) && Boolean(window.Shopify),
+            hasBcPreviewCodeForm: has(
+              'form[action*="preview-code"], input[name="preview_code"], input[name="bc_preview_code"], input[name="guestTkn"]'
+            ),
+            hasPasswordInput: has('input[type="password"]'),
+            hasStorefrontLandmarks,
+          },
+        };
+      });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (
+        attempt < 3 &&
+        /Execution context was destroyed|Cannot find context with specified id/i.test(msg)
+      ) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+      throw err;
+    }
+  }
 }
 
 /**
@@ -467,14 +550,15 @@ export async function assertNoAuthChallenge(
  * Connect to an existing repo Chrome over CDP with focus-safe guards enabled by default.
  */
 export async function connectFocusSafe(
-  cdpUrl = process.env.CDP_URL || 'http://127.0.0.1:9333',
+  cdpUrl = '',
   {
     allowFocus = process.env.BROWSER_FOCUS === '1',
     defaultTimeout = Number(process.env.BROWSER_DEFAULT_TIMEOUT) || 0,
   } = {}
 ) {
+  const resolvedCdpUrl = resolveCdpUrl(cdpUrl);
   const { chromium } = await loadPlaywrightCore();
-  const browser = await chromium.connectOverCDP(cdpUrl);
+  const browser = await connectOverCdpSafe(chromium, resolvedCdpUrl);
   const state = { usedDeviceEmulation: false };
   let cleanupFocusGuards = null;
   let cdp = null;
@@ -483,11 +567,9 @@ export async function connectFocusSafe(
   try {
     const ctx = browser.contexts()[0];
     if (!ctx) {
-      throw new Error(`No browser context found on CDP endpoint ${cdpUrl}`);
+      throw new Error(`No browser context found on CDP endpoint ${resolvedCdpUrl}`);
     }
-    const page =
-      ctx.pages()[0] ??
-      (allowFocus ? await ctx.newPage() : await createBackgroundPage(browser, ctx));
+    const page = await selectPrimaryPage(browser, ctx, { allowFocus });
     cdp = await ctx.newCDPSession(page);
 
     if (!allowFocus) {

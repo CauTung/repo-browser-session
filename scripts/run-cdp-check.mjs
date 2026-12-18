@@ -16,6 +16,9 @@ import {
   applyNoFocusGuards,
   assertNotMinimized,
   connectFocusSafe,
+  resolveCdpUrl,
+  selectPrimaryPage,
+  connectOverCdpSafe,
   truncate,
   captureGateSnapshot,
   detectBlockingGateSnapshot,
@@ -30,6 +33,9 @@ export {
   applyNoFocusGuards,
   assertNotMinimized,
   connectFocusSafe,
+  resolveCdpUrl,
+  selectPrimaryPage,
+  connectOverCdpSafe,
   captureGateSnapshot,
   detectBlockingGateSnapshot,
   assertNoAuthChallenge,
@@ -120,6 +126,48 @@ export function isCriticalHttpFailure(urlStr, status, allowedOrigins) {
 }
 
 /**
+ * Determines whether a failed network request should fail the check.
+ * Filters out ERR_ABORTED and noisy third-party tracker failures unless strict3p is enabled.
+ */
+export function isCriticalRequestFailure(
+  urlStr,
+  errText,
+  allowedOrigins,
+  { block3p = false, strict3p = false } = {}
+) {
+  if (errText === 'net::ERR_ABORTED') return false;
+  if (block3p && errText === 'net::ERR_BLOCKED_BY_CLIENT' && shouldBlockThirdParty(urlStr)) {
+    return false;
+  }
+  if (!strict3p && shouldBlockThirdParty(urlStr)) {
+    return false;
+  }
+  let u;
+  try {
+    u = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  const origins =
+    allowedOrigins instanceof Set
+      ? allowedOrigins
+      : new Set(
+          Array.isArray(allowedOrigins)
+            ? allowedOrigins.filter(Boolean)
+            : allowedOrigins
+              ? [allowedOrigins]
+              : []
+        );
+  if (strict3p || origins.size === 0 || origins.has(u.origin)) return true;
+  return (
+    u.pathname.includes('/cart.js') ||
+    u.pathname.includes('/cart/') ||
+    u.pathname.includes('/api/storefront/') ||
+    u.pathname.includes('/graphql')
+  );
+}
+
+/**
  * Pure evaluator for Live / Production environment verification.
  * Ensures no preview theme, preview bar, or preview cookies are active.
  */
@@ -166,7 +214,7 @@ function printHelp() {
   console.log(`Usage: node run-cdp-check.mjs [options]
 
 Options:
-  --cdp <url>             CDP endpoint URL (env: CDP_URL, default: http://127.0.0.1:9333)
+  --cdp <url>             CDP endpoint URL (env: CDP_URL, .browser/config.env, default: http://127.0.0.1:9333)
   --url <url>             Target URL to navigate to (env: APP_URL)
   --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, args })
   --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, args }
@@ -176,6 +224,7 @@ Options:
   --inspect <selector>    Extract compact count/visible/text/rect for selector (repeatable)
   --assert-no-overflow    Fail if scrollWidth > innerWidth + 1 on any tested viewport
   --block-3p              Block common analytics/marketing/chat scripts for faster loads
+  --strict-3p             Treat non-blocked 3rd-party request failures as check failures
   --screenshot <file>     Save screenshot filename to task evidence or .browser/screenshots/
   --full-page             Capture full-page screenshot when --screenshot is set
   --format <png|jpeg>     Screenshot format (default: png, or inferred from filename)
@@ -197,7 +246,7 @@ Exit codes:
 
 function parseCliArgs(argv) {
   const opts = {
-    cdp: process.env.CDP_URL || 'http://127.0.0.1:9333',
+    cdp: '',
     url: process.env.APP_URL || '',
     check: '',
     eval: '',
@@ -211,6 +260,7 @@ function parseCliArgs(argv) {
     inspect: [],
     assertNoOverflow: false,
     block3p: false,
+    strict3p: false,
     live: process.env.TEST_LIVE === '1',
     allowFocus: process.env.BROWSER_FOCUS === '1',
     allowLoginPage: false,
@@ -260,6 +310,8 @@ function parseCliArgs(argv) {
       opts.assertNoOverflow = true;
     } else if (a === '--block-3p') {
       opts.block3p = true;
+    } else if (a === '--strict-3p') {
+      opts.strict3p = true;
     } else if (a === '--live') {
       opts.live = true;
     } else if (a === '--allow-focus') {
@@ -453,11 +505,12 @@ async function runCli(argv) {
     return;
   }
 
+  opts.cdp = resolveCdpUrl(opts.cdp);
   const validWaits = new Set(['domcontentloaded', 'load', 'networkidle']);
   const waitUntil = validWaits.has(opts.wait) ? opts.wait : 'domcontentloaded';
 
   const { chromium } = await loadPlaywrightCore();
-  const browser = await chromium.connectOverCDP(opts.cdp);
+  const browser = await connectOverCdpSafe(chromium, opts.cdp);
 
   const consoleErrors = [];
   const pageErrors = [];
@@ -474,9 +527,7 @@ async function runCli(argv) {
     if (!ctx) {
       throw new Error(`No browser context found on CDP endpoint ${opts.cdp}`);
     }
-    page =
-      ctx.pages()[0] ??
-      (opts.allowFocus ? await ctx.newPage() : await createBackgroundPage(browser, ctx));
+    page = await selectPrimaryPage(browser, ctx, { allowFocus: opts.allowFocus });
     cdp = await ctx.newCDPSession(page);
     if (!opts.allowFocus) {
       cleanupFocusGuards = await applyNoFocusGuards({ browser, ctx, page, cdp, state });
@@ -501,11 +552,14 @@ async function runCli(argv) {
     });
     page.on('requestfailed', (req) => {
       const errText = req.failure()?.errorText || 'failed';
-      if (errText === 'net::ERR_ABORTED') return;
-      if (opts.block3p && errText === 'net::ERR_BLOCKED_BY_CLIENT' && shouldBlockThirdParty(req.url())) {
-        return;
+      if (
+        isCriticalRequestFailure(req.url(), errText, allowedOrigins, {
+          block3p: opts.block3p,
+          strict3p: opts.strict3p,
+        })
+      ) {
+        pushCapped(requestFailures, truncate(`${req.method()} ${req.url()} (${errText})`));
       }
-      pushCapped(requestFailures, truncate(`${req.method()} ${req.url()} (${errText})`));
     });
     page.on('response', (res) => {
       if (isCriticalHttpFailure(res.url(), res.status(), allowedOrigins)) {
@@ -712,6 +766,9 @@ async function runCli(argv) {
     }
     if (cdp && state.usedDeviceEmulation) {
       await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+    }
+    if (cdp) {
+      await cdp.detach().catch(() => {});
     }
     await browser.close().catch(() => {});
   }

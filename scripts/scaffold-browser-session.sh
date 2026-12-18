@@ -59,18 +59,23 @@ fi
 
 port_free() {
   if command -v lsof >/dev/null 2>&1; then
-    ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
-  elif command -v ss >/dev/null 2>&1; then
-    ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1$"
-  else
-    return 0
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 1
   fi
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]$1$" && return 1
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    curl --noproxy '*' --silent --max-time 1 "http://127.0.0.1:$1/json/version" >/dev/null 2>&1 && return 1
+  fi
+  return 0
 }
 
+PORT_START="${BROWSER_PORT_START:-9400}"
+PORT_END="${BROWSER_PORT_END:-9499}"
 if [ -z "$PORT" ]; then
-  for p in $(seq 9400 9499); do port_free "$p" && { PORT="$p"; break; }; done
+  for p in $(seq "$PORT_START" "$PORT_END"); do port_free "$p" && { PORT="$p"; break; }; done
 fi
-[ -n "$PORT" ] || { echo "scaffold: no free port in 9400-9499" >&2; exit 1; }
+[ -n "$PORT" ] || { echo "scaffold: no free port in ${PORT_START}-${PORT_END}" >&2; exit 1; }
 
 mkdir -p "$B/bin" "$B/logs" "$B/screenshots"
 
@@ -82,7 +87,7 @@ cat > "$B/bin/chrome.sh" <<'SCRIPT'
 #   chrome.sh start | status | stop | cdp-url | front
 #
 # Default: runs a visible focus-safe window (non-headless) so you can inspect or solve gates.
-# Headless (ngầm) when requested: BROWSER_HEADLESS=1 chrome.sh start (or --headless)
+# Headless (background) when requested: BROWSER_HEADLESS=1 chrome.sh start (or --headless)
 # Linux virtual display (full non-headless Chrome, zero desktop interaction): --xvfb or BROWSER_XVFB=1
 # Exit codes: 0 ok, 1 down / failed / cannot verify, 2 usage, 3 port held by someone else.
 set -uo pipefail
@@ -116,7 +121,7 @@ load_record() {
 }
 load_record
 
-cdp() { curl --fail --silent --max-time 2 --output /dev/null "http://127.0.0.1:$PORT/json/version"; }
+cdp() { curl --noproxy '*' --fail --silent --max-time 2 --output /dev/null "http://127.0.0.1:$PORT/json/version"; }
 
 # --- One start/stop at a time per port ----------------------------------------------
 # mkdir is atomic on every OS (flock is missing on macOS). The lock records the holder's PID,
@@ -199,7 +204,7 @@ is_pid_headless() {
 # and LISTEN_ERR. free means a tool confirmed that nothing listens; unknown means no tool could say.
 listener_lookup() {
   LISTEN_STATE=unknown; LISTEN_PIDS=""; LISTEN_ERR=""
-  local out err rc
+  local out err rc lsof_free=0 ss_checked=0
   if command -v lsof >/dev/null 2>&1; then
     err="$(mktemp "${TMPDIR:-/tmp}/lsof-err-XXXXXX")" || { LISTEN_ERR="cannot create a temp file"; return; }
     out="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -Fp 2>"$err")"; rc=$?
@@ -209,10 +214,14 @@ listener_lookup() {
       LISTEN_STATE=busy; [ -n "$LISTEN_PIDS" ] && LISTEN_ERR="" || LISTEN_ERR="lsof listed a listener without a PID"
       return
     fi
-    if [ "$rc" -eq 1 ] && [ -z "$LISTEN_ERR" ] && [ -z "$out" ]; then LISTEN_STATE=free; return; fi
-    [ -n "$LISTEN_ERR" ] || LISTEN_ERR="lsof failed (exit $rc)"
+    if [ "$rc" -eq 1 ] && [ -z "$LISTEN_ERR" ] && [ -z "$out" ]; then
+      lsof_free=1
+    else
+      [ -n "$LISTEN_ERR" ] || LISTEN_ERR="lsof failed (exit $rc)"
+    fi
   fi
   if command -v ss >/dev/null 2>&1; then
+    ss_checked=1
     out="$(ss -ltnpH "sport = :$PORT" 2>&1)"; rc=$?
     if [ "$rc" -eq 0 ]; then
       if [ -z "$out" ]; then LISTEN_STATE=free; LISTEN_ERR=""; return; fi
@@ -222,6 +231,9 @@ listener_lookup() {
       return
     fi
     LISTEN_ERR="${LISTEN_ERR:+$LISTEN_ERR; }ss failed: $(printf '%s' "$out" | head -c 120 | tr '\n' ' ')"
+  fi
+  if [ "$lsof_free" -eq 1 ] && [ "$ss_checked" -eq 0 ]; then
+    LISTEN_STATE=free; LISTEN_ERR=""; return
   fi
   [ -n "$LISTEN_ERR" ] || LISTEN_ERR="neither lsof nor ss is available"
   LISTEN_STATE=unknown
@@ -398,7 +410,11 @@ launch() {
     RUN_CMD=(env -u WAYLAND_DISPLAY "DISPLAY=$XVFB_DISPLAY" "$CHROME" "${FLAGS[@]}" "$URL")
   fi
   if command -v systemd-run >/dev/null 2>&1 && systemd-run --user --version >/dev/null 2>&1; then
-    systemd-run --user --unit="chrome-$PORT" "${RUN_CMD[@]}" >"$LOG" 2>&1 || {
+    local unit_hash unit_name
+    unit_hash="$(printf '%s' "$ROOT" | cksum | awk '{print $1}')"
+    unit_name="chrome-${PORT}-${unit_hash}"
+    systemctl --user reset-failed "${unit_name}.service" >/dev/null 2>&1 || true
+    systemd-run --user --collect --unit="$unit_name" "${RUN_CMD[@]}" >"$LOG" 2>&1 || {
       nohup "${RUN_CMD[@]}" >"$LOG" 2>&1 &
       disown $! 2>/dev/null || true
     }

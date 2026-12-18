@@ -22,8 +22,12 @@ for a in "$@"; do
 done
 
 if [ "${#ROOTS[@]}" -eq 0 ]; then
-  [ -d /var/www/html ] && ROOTS+=(/var/www/html)
-  ROOTS+=("$HOME")
+  if [ -n "${BROWSER_SYNC_ROOTS:-}" ]; then
+    IFS=':' read -r -a ROOTS <<< "$BROWSER_SYNC_ROOTS"
+  else
+    [ -d /var/www/html ] && ROOTS+=(/var/www/html)
+    ROOTS+=("$HOME")
+  fi
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

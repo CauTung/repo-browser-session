@@ -20,8 +20,7 @@ project, and the agent never drives the user's own browser.
    Use that repo's documented port and URL — never invent them.
 2. If `.browser/` is missing, scaffold it (below). A bare
    `google-chrome --remote-debugging-port=N` is how profile and port collisions start.
-3. Known instances: `~/work/autoviihde/migrato` on `9333`; `~/work/odoo-shopify-app`
-   on `9222` (its handover runbook); `shopify_app_store_pulse` has ad-hoc scripts only.
+3. Override port/URL/cache via `BROWSER_CDP_PORT`, `CDP_URL`, `APP_URL`, or `REPO_BROWSER_CACHE_DIR` (when unset, drivers auto-read `<cwd>/.browser/config.env`).
 
 ## Contract
 
