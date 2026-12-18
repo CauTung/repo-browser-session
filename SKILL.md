@@ -67,8 +67,8 @@ Load [CDP driver](references/cdp-driver.md) when writing driver code.
 ### Bulk Admin / CMS & Multi-Step Flows
 - **File-first (no repeated `node - <<'EOF'`)**: Save any `>1`-step or bulk script to `<artifact-dir>/scratch/<job>.mjs` (or `--check <file>`) and iterate with `edit_file` instead of re-emitting inline heredocs.
 - **Fail-fast probe timeouts**: Set `page.setDefaultTimeout(6000)` (or `connectFocusSafe(cdpUrl, { defaultTimeout: 6000 })`) when probing Polaris/Shadow DOM/iframe selectors so misses fail in seconds instead of hanging 30s as background tasks.
-- **Auth/challenge guard**: Call `await assertNoAuthChallenge()` after navigations so `challenges/user_verification`, `/login`, or Cloudflare halts immediately with exit code `2`.
-- **Resilient batch contract**: Prefer same-origin `fetch`/GraphQL inside the authenticated `.browser/` session when a clean endpoint/headers are observed; for UI loops, run **1-item pilot -> batch with `try/catch` + 1 retry/item + `checkpoint.json` (idempotent)** so one timeout never aborts the run.
+- **Auth/challenge guard**: Call `await assertNoAuthChallenge({ throwOnBlock: true })` inside `runBatch` (or `await assertNoAuthChallenge()` in scripts) so `challenges/user_verification`, `/login`, or Cloudflare halts immediately with exit code `2`.
+- **Resilient paced batch (`runBatch`)**: Import `runBatch` from `scripts/cdp-connect.mjs` (`pilot: true` for 1 item first, `checkpoint.json`, `try/catch` + 1 retry, 1-line JSON summary). When a clean same-origin `fetch`/GraphQL endpoint is observed during the pilot Save, replay the remaining items via paced `fetch` inside the authenticated tab. **Keep `concurrency: 1` with `delayMs`/`jitterMs` (default `500ms + 0–400ms` jitter)** — never burst mutations without delay, or Google/Chrome/Cloudflare/Shopify Admin will trigger `429` or `user_verification` blocks.
 
 ### Evidence Location Contract (Integration with `/process-task`)
 - **Inside a task**: Save screenshots to `tasks/<TASK_DIR>/evidence/screenshots/r<round>_<ac>_<viewport>.png` so they integrate into `03_verification_and_handover.md`.

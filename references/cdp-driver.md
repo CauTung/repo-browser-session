@@ -239,12 +239,9 @@ For Shopify Admin, CMS data updates, or any flow with `>1` interaction step:
 
 1. **File-first (never loop inline `node - <<'EOF'`)**: Save the script to `<artifact-dir>/scratch/<job>.mjs` (or pass `--check <file>`) and refine with `edit_file`. Re-sending heredocs burns tokens and turns selector misses into noisy retries.
 2. **Fail-fast probe timeout (`6000ms`)**: Playwright's default `30s` action timeout causes selector probes (Polaris Web Components like `s-quick-text-field`, Shadow DOM, Theme Editor iframes) to exceed shell wait limits and turn into background tasks. Pass `{ defaultTimeout: 6000 }` to `connectFocusSafe` (and explicit `timeout: 15000` only on slow `page.goto` calls).
-3. **Challenge/login guard**: Always call `await assertNoAuthChallenge()` right after `page.goto()` (and after redirects/saves). On `challenges/user_verification`, `/login`, or Cloudflare, it prints `NEEDS_MANUAL_ACTION`, detaches cleanly, and exits `2` so the agent stops and asks the user to verify once in the visible `.browser/` window.
-4. **Prefer same-origin `fetch`/GraphQL when observable**: When the `.browser/` session is already authenticated and the admin UI uses a clean same-origin GraphQL/REST endpoint (observable via DevTools Network), executing `await page.evaluate(...)` `fetch()` calls in batches is ~10–20x faster and far less brittle than clicking Polaris forms.
-5. **Resilient UI batch contract (Pilot -> Try/Catch + Retry -> Checkpoint)**: When UI clicks are required:
-   - Run **1 item first (pilot)** to verify selectors and save confirmation before looping.
-   - Persist progress in `checkpoint.json` (skip already-completed IDs on rerun so batches are idempotent).
-   - Wrap each item in `try/catch` with `1` retry so a single transient `page.goto` or save timeout never aborts the entire batch.
+3. **Challenge/login guard**: Use `await assertNoAuthChallenge({ throwOnBlock: true })` inside `runBatch` (or `await assertNoAuthChallenge()` in standalone scripts) right after navigations. On `challenges/user_verification`, `/login`, or Cloudflare, it halts immediately with `NEEDS_MANUAL_ACTION` (exit `2`) while preserving completed checkpoint items.
+4. **Pilot Capture → Paced Same-Origin `fetch`/GraphQL Replay**: For 10–100+ identical updates, intercept 1 real UI Save (`page.on('request', ...)` during pilot #1) to capture the verified same-origin URL, headers, and payload shape, then replay the remaining records via `page.evaluate(() => fetch(...))` inside `runBatch()`.
+5. **Anti-bot / Anti-429 Pacing (CRITICAL)**: Never fire burst parallel mutations (`concurrency > 2` or `delayMs: 0`) against Google, Chrome-synced accounts, Cloudflare, or Shopify Admin — rapid mutation bursts trigger `429 Too Many Requests`, `user_verification` challenges, or account security alerts. Keep `runBatch` defaults (`concurrency: 1`, `delayMs: 500–800`, `jitterMs: 400–600`), always run `pilot: true` on 1 item first, and honor `429` / `Retry-After` backoff.
 
 ```js
 import fs from 'node:fs';
@@ -258,37 +255,33 @@ const skillDir = [
   path.join(os.homedir(), '.agents/skills/repo-browser-session'),
 ].find((d) => d && fs.existsSync(path.join(d, 'scripts/cdp-connect.mjs')));
 
-const { connectFocusSafe } = await import(
+const { connectFocusSafe, runBatch } = await import(
   pathToFileURL(path.join(skillDir, 'scripts/cdp-connect.mjs')).href
 );
 
-const CHECKPOINT_PATH = path.resolve('checkpoint.json');
-const done = new Set(fs.existsSync(CHECKPOINT_PATH) ? JSON.parse(fs.readFileSync(CHECKPOINT_PATH, 'utf8')) : []);
-const items = []; // load target IDs/URLs; test with items.slice(0, 1) as pilot first
-
-const { page, assertNoAuthChallenge, close } = await connectFocusSafe('', {
-  defaultTimeout: 6000,
-});
+const items = []; // e.g. [{ id, url, payload }, ...]; pass --pilot to run 1 pending item first
+const { page, assertNoAuthChallenge, close } = await connectFocusSafe('', { defaultTimeout: 6000 });
 
 try {
-  for (const item of items) {
-    if (done.has(item.id)) continue;
-    let saved = false;
-    for (let attempt = 1; attempt <= 2 && !saved; attempt += 1) {
-      try {
-        await page.goto(item.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
-        await assertNoAuthChallenge();
-        // ... perform idempotent edit + Save + assert saved state ...
-        done.add(item.id);
-        fs.writeFileSync(CHECKPOINT_PATH, JSON.stringify([...done], null, 2));
-        saved = true;
-      } catch (err) {
-        if (err?.code === 'NEEDS_MANUAL_ACTION' || attempt === 2) {
-          console.error(`ITEM_FAIL id=${item.id} attempt=${attempt}: ${err.message}`);
-        }
-      }
-    }
-  }
+  await runBatch({
+    items,
+    checkpointPath: path.resolve('checkpoint.json'),
+    pilot: process.argv.includes('--pilot'),
+    concurrency: 1, // sequential + randomized jitter prevents 429 / user_verification triggers
+    delayMs: 600,
+    jitterMs: 500,
+    retries: 1,
+    onItem: async (item) => {
+      // Option A (fastest & safe): same-origin fetch() inside authenticated page (after capturing endpoint on pilot)
+      // const res = await page.evaluate(async (p) => { ... return { status: r.status, retryAfter: r.headers.get('retry-after') }; }, item.payload);
+      // if (res.status === 429) { const e = new Error('HTTP 429'); e.status = 429; e.retryAfterMs = (Number(res.retryAfter) || 3) * 1000; throw e; }
+
+      // Option B (UI flow):
+      await page.goto(item.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+      await assertNoAuthChallenge({ throwOnBlock: true });
+      // ... perform idempotent edit + Save + assert saved state ...
+    },
+  });
 } finally {
   await close();
 }

@@ -10,6 +10,7 @@ import {
   detectBlockingGateSnapshot,
   NeedsManualActionError,
   resolveCdpUrl,
+  runBatch,
   selectPrimaryPage,
 } from '../scripts/cdp-connect.mjs';
 import {
@@ -215,4 +216,103 @@ test('connectOverCdpSafe surfaces actionable start hint on ECONNREFUSED', async 
     () => connectOverCdpSafe(fakeChromium, 'http://127.0.0.1:9411'),
     /chrome\.sh start/
   );
+});
+
+test('runBatch supports pilot mode, checkpoint resume, 429 retry, and challenge abort', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-batch-'));
+  const ckPath = path.join(tmpDir, 'checkpoint.json');
+  const prevExitCode = process.exitCode;
+
+  try {
+    // 1. Pilot mode executes only 1 item and saves checkpoint
+    const pilotSeen = [];
+    const pilotRes = await runBatch({
+      items: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+      checkpointPath: ckPath,
+      pilot: true,
+      delayMs: 0,
+      jitterMs: 0,
+      quiet: true,
+      onItem: async (item) => { pilotSeen.push(item.id); },
+    });
+    assert.equal(pilotRes.status, 'PASS');
+    assert.deepEqual(pilotSeen, ['a']);
+    assert.equal(pilotRes.succeeded, 1);
+
+    // 2. Resume skips 'a', retries 'b' on HTTP 429, and passes 'c'
+    const resumedSeen = [];
+    let bAttempts = 0;
+    const resumeRes = await runBatch({
+      items: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+      checkpointPath: ckPath,
+      retries: 1,
+      delayMs: 0,
+      jitterMs: 0,
+      backoffMs: 5,
+      quiet: true,
+      onItem: async (item) => {
+        resumedSeen.push(item.id);
+        if (item.id === 'b' && bAttempts === 0) {
+          bAttempts += 1;
+          const e = new Error('HTTP 429 Too Many Requests');
+          e.status = 429;
+          e.retryAfterMs = 5;
+          throw e;
+        }
+      },
+    });
+    assert.equal(resumeRes.status, 'PASS');
+    assert.equal(resumeRes.skipped, 1);
+    assert.equal(resumeRes.succeeded, 2);
+    assert.deepEqual(resumedSeen, ['b', 'b', 'c']);
+
+    // 3. Aborts immediately on NeedsManualActionError without running subsequent items
+    const ckAbort = path.join(tmpDir, 'abort-checkpoint.json');
+    const abortSeen = [];
+    const abortRes = await runBatch({
+      items: [{ id: '1' }, { id: '2' }, { id: '3' }],
+      checkpointPath: ckAbort,
+      retries: 2,
+      delayMs: 0,
+      jitterMs: 0,
+      quiet: true,
+      onItem: async (item) => {
+        abortSeen.push(item.id);
+        if (item.id === '2') {
+          throw new NeedsManualActionError({
+            reason: 'CAPTCHA_OR_CHALLENGE',
+            detail: 'Challenge hit',
+            url: 'https://admin.shopify.com/challenges/user_verification',
+          });
+        }
+      },
+    });
+    assert.equal(abortRes.status, 'NEEDS_MANUAL_ACTION');
+    assert.equal(process.exitCode, 2);
+    assert.deepEqual(abortSeen, ['1', '2']);
+    const savedAbort = JSON.parse(fs.readFileSync(ckAbort, 'utf8'));
+    assert.deepEqual(savedAbort.done, ['1']);
+
+    // 4. Exhausted retries record failed item and set FAIL status
+    const ckFail = path.join(tmpDir, 'fail-checkpoint.json');
+    const failRes = await runBatch({
+      items: [{ id: 'ok' }, { id: 'bad' }],
+      checkpointPath: ckFail,
+      retries: 1,
+      delayMs: 0,
+      jitterMs: 0,
+      backoffMs: 1,
+      quiet: true,
+      onItem: async (item) => {
+        if (item.id === 'bad') throw new Error('Selector missing');
+      },
+    });
+    assert.equal(failRes.status, 'FAIL');
+    assert.equal(failRes.failedCount, 1);
+    assert.match(failRes.failed.bad, /Selector missing/);
+    assert.equal(process.exitCode, 1);
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

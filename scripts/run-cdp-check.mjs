@@ -24,6 +24,7 @@ import {
   detectBlockingGateSnapshot,
   assertNoAuthChallenge,
   NeedsManualActionError,
+  runBatch,
 } from './cdp-connect.mjs';
 
 export {
@@ -40,6 +41,7 @@ export {
   detectBlockingGateSnapshot,
   assertNoAuthChallenge,
   NeedsManualActionError,
+  runBatch,
 };
 
 const MAX_ITEMS = 15;
