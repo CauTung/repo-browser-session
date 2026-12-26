@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyViewport,
   assertNoAuthChallenge,
   bootstrapPlaywrightCache,
   captureGateSnapshot,
@@ -13,6 +14,7 @@ import {
   detectBlockingGateSnapshot,
   detectChromeBinary,
   NeedsManualActionError,
+  parseShellEnvValue,
   resolveCacheDir,
   resolveCdpUrl,
   resolveSkillDir,
@@ -25,6 +27,8 @@ import {
   evaluateLiveGate,
   isCriticalHttpFailure,
   isCriticalRequestFailure,
+  parseCliArgs,
+  resolveEvidenceDir,
   shouldBlockThirdParty,
 } from '../scripts/run-cdp-check.mjs';
 
@@ -468,6 +472,224 @@ test('scaffold-browser-session.sh avoids ports already claimed in sibling config
     const cfgB = fs.readFileSync(path.join(repoB, '.browser', 'config.env'), 'utf8');
     assert.match(cfgB, /BROWSER_PORT=9401\b/);
     execFileSync('bash', ['-n', path.join(repoB, '.browser', 'bin', 'chrome.sh')]);
+  } finally {
+    fs.rmSync(tmpParent, { recursive: true, force: true });
+  }
+});
+
+test('parseShellEnvValue and detectChromeBinary handle printf %q escaped paths with spaces', () => {
+  assert.equal(
+    parseShellEnvValue('/Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome'),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+  );
+  assert.equal(parseShellEnvValue('"/tmp/Google Chrome"'), '/tmp/Google Chrome');
+  assert.equal(parseShellEnvValue("'/tmp/Google Chrome'"), '/tmp/Google Chrome');
+  assert.equal(parseShellEnvValue('/usr/bin/google-chrome # inline comment'), '/usr/bin/google-chrome');
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-spaced-chrome-'));
+  const fakeChrome = path.join(tmpRepo, 'Google Chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(tmpRepo, '.browser'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'config.env'),
+    `BROWSER_PORT=9496\nBROWSER_CHROME_PATH=${fakeChrome.replace(/ /g, '\\ ')}\n`
+  );
+  try {
+    assert.equal(detectChromeBinary(tmpRepo, tmpRepo), fakeChrome);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('verifyRepoBrowserOwnership checks explicit loopback URLs, skips non-loopback, and fails closed on CANNOT VERIFY', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-own-'));
+  const fakeChrome = path.join(tmpRepo, 'fake-chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(path.join(tmpRepo, '.browser', 'bin'), { recursive: true });
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'config.env'),
+    `BROWSER_PORT=9495\nBROWSER_CHROME_PATH=${fakeChrome}\n`
+  );
+  fs.writeFileSync(
+    path.join(tmpRepo, '.browser', 'bin', 'chrome.sh'),
+    '#!/bin/sh\necho "CONFLICT: port $BROWSER_CDP_PORT is held by pid 999" >&2\nexit 3\n',
+    { mode: 0o755 }
+  );
+
+  const prevExitCode = process.exitCode;
+  try {
+    // Non-loopback URL skips local chrome.sh check
+    const remote = verifyRepoBrowserOwnership('http://10.0.0.5:9222', tmpRepo);
+    assert.equal(remote.checked, false);
+
+    // Explicit loopback URL STILL enforces chrome.sh ownership check
+    await assert.rejects(
+      () => connectFocusSafe('http://127.0.0.1:9495', { cwd: tmpRepo }),
+      /Refusing to attach to http:\/\/127\.0\.0\.1:9495/
+    );
+
+    // CANNOT VERIFY (exit 1) also fails closed in connectFocusSafe and runDoctor
+    fs.writeFileSync(
+      path.join(tmpRepo, '.browser', 'bin', 'chrome.sh'),
+      '#!/bin/sh\necho "CANNOT VERIFY port 9495: lsof unavailable" >&2\nexit 1\n',
+      { mode: 0o755 }
+    );
+    const unver = verifyRepoBrowserOwnership('http://127.0.0.1:9495', tmpRepo);
+    assert.equal(unver.checked, true);
+    assert.equal(unver.unverifiable, true);
+
+    await assert.rejects(
+      () => connectFocusSafe('http://127.0.0.1:9495', { cwd: tmpRepo }),
+      /ownership could not be verified/
+    );
+
+    const doc = await runDoctor({ cwd: tmpRepo, quiet: true });
+    assert.equal(doc.status, 'FAIL');
+    assert.equal(doc.repoBrowser.portUnverifiable, true);
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('applyViewport validates specs and rejects invalid dimensions', async () => {
+  const calls = [];
+  const fakeCdp = {
+    async send(method, params) {
+      calls.push({ method, params });
+    },
+  };
+  const state = {};
+  await applyViewport({}, fakeCdp, '1280x720', state);
+  assert.equal(state.usedDeviceEmulation, true);
+  assert.equal(calls[0].params.width, 1280);
+  assert.equal(calls[0].params.height, 720);
+
+  await assert.rejects(() => applyViewport({}, fakeCdp, 'tablet', state), /Invalid viewport/);
+  await assert.rejects(() => applyViewport({}, fakeCdp, '0x720', state), /Invalid viewport/);
+  await assert.rejects(
+    () => applyViewport({}, fakeCdp, { width: -10, height: 500 }, state),
+    /Invalid viewport dimensions/
+  );
+});
+
+test('runBatch pilot succeeds with prior stale failure in checkpoint and preserves prior exitCode', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-batch-pilot-'));
+  const ckPath = path.join(tmpDir, 'checkpoint.json');
+  const prevExitCode = process.exitCode;
+  try {
+    fs.writeFileSync(
+      ckPath,
+      JSON.stringify({ done: ['a'], failed: { stale_id: 'old timeout' } }),
+      'utf8'
+    );
+    process.exitCode = 1;
+    const res = await runBatch({
+      items: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+      checkpointPath: ckPath,
+      pilot: true,
+      delayMs: 0,
+      jitterMs: 0,
+      quiet: true,
+      onItem: async () => {},
+    });
+    assert.equal(res.status, 'PASS');
+    assert.equal(res.failedCount, 0);
+    assert.equal(res.succeeded, 1);
+    // Passing runBatch must not clobber an existing non-zero exitCode
+    assert.equal(process.exitCode, 1);
+    // Atomic rename leaves no temp files behind
+    const leftover = fs.readdirSync(tmpDir).filter((f) => f.endsWith('.tmp'));
+    assert.deepEqual(leftover, []);
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseCliArgs validates flags and resolveEvidenceDir is lazy and broken-symlink safe', () => {
+  assert.equal(parseCliArgs(['--skip-ownership-check', '--timeout', '8000']).skipOwnershipCheck, true);
+  assert.equal(parseCliArgs(['--timeout', '8000']).timeout, 8000);
+  assert.throws(() => parseCliArgs(['--wait', 'bogus']), /Invalid --wait/);
+  assert.throws(() => parseCliArgs(['--timeout', 'abc']), /Invalid --timeout/);
+  assert.throws(() => parseCliArgs(['--format', 'bmp']), /Invalid --format/);
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-ev-'));
+  const prevScreenshot = process.env.BROWSER_SCREENSHOT_DIR;
+  const prevEvidence = process.env.EVIDENCE_DIR;
+  const prevTask = process.env.TASK_DIR;
+  try {
+    delete process.env.BROWSER_SCREENSHOT_DIR;
+    delete process.env.EVIDENCE_DIR;
+    delete process.env.TASK_DIR;
+
+    // Lazy create=false must not create .browser/screenshots
+    const lazyDir = resolveEvidenceDir({ create: false, cwd: tmpRepo });
+    assert.equal(lazyDir, path.join(tmpRepo, '.browser', 'screenshots'));
+    assert.equal(fs.existsSync(path.join(tmpRepo, '.browser')), false);
+
+    // Broken symlink under tasks/ must not crash
+    fs.mkdirSync(path.join(tmpRepo, 'tasks', 'TASK-1'), { recursive: true });
+    fs.symlinkSync('/nonexistent/target/path', path.join(tmpRepo, 'tasks', 'broken-link'));
+    const taskEv = resolveEvidenceDir({ create: false, cwd: tmpRepo });
+    assert.equal(taskEv, path.join(tmpRepo, 'tasks', 'TASK-1', 'evidence', 'screenshots'));
+    assert.equal(fs.existsSync(taskEv), false);
+  } finally {
+    if (prevScreenshot === undefined) delete process.env.BROWSER_SCREENSHOT_DIR;
+    else process.env.BROWSER_SCREENSHOT_DIR = prevScreenshot;
+    if (prevEvidence === undefined) delete process.env.EVIDENCE_DIR;
+    else process.env.EVIDENCE_DIR = prevEvidence;
+    if (prevTask === undefined) delete process.env.TASK_DIR;
+    else process.env.TASK_DIR = prevTask;
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('scaffold-browser-session.sh --force from relative "." keeps its own port and sync-all-chrome-sh.sh syncs spaced paths', () => {
+  const tmpParent = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-force-sync-'));
+  const repoSpaced = path.join(tmpParent, 'my repo');
+  const repoProfile = path.join(tmpParent, 'profile');
+  const fakeChrome = path.join(tmpParent, 'Google Chrome');
+  fs.writeFileSync(fakeChrome, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  fs.mkdirSync(repoSpaced, { recursive: true });
+  fs.mkdirSync(repoProfile, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: repoSpaced });
+  execFileSync('git', ['init', '-q'], { cwd: repoProfile });
+
+  const scaffoldPath = path.resolve('scripts/scaffold-browser-session.sh');
+  const syncPath = path.resolve('scripts/sync-all-chrome-sh.sh');
+  try {
+    execFileSync('bash', [scaffoldPath, '.', '--chrome', fakeChrome], {
+      cwd: repoSpaced,
+      env: { ...process.env, BROWSER_PORT_START: '9460', BROWSER_PORT_END: '9465' },
+    });
+    execFileSync('bash', [scaffoldPath, '.', '--chrome', fakeChrome, '--force'], {
+      cwd: repoSpaced,
+      env: { ...process.env, BROWSER_PORT_START: '9460', BROWSER_PORT_END: '9465' },
+    });
+    const cfgSpaced = fs.readFileSync(path.join(repoSpaced, '.browser', 'config.env'), 'utf8');
+    assert.match(cfgSpaced, /BROWSER_PORT=9460\b/);
+
+    // Verify embedded chrome.sh uses ps -ww and passes syntax check
+    const chromeSh = fs.readFileSync(path.join(repoSpaced, '.browser', 'bin', 'chrome.sh'), 'utf8');
+    assert.match(chromeSh, /ps -ww -p/);
+    assert.match(chromeSh, /ps -ww -eo/);
+
+    // Create outdated chrome.sh in a repo named "profile" (must NOT be pruned!)
+    fs.mkdirSync(path.join(repoProfile, '.browser', 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(repoProfile, '.browser', 'bin', 'chrome.sh'), '#!/usr/bin/env bash\necho old\n', {
+      mode: 0o755,
+    });
+
+    const dryOut = execFileSync('bash', [syncPath, '--dry-run', tmpParent], { encoding: 'utf8' });
+    assert.match(dryOut, /total=2 outdated=1 already_current=1/);
+
+    const syncOut = execFileSync('bash', [syncPath, tmpParent], { encoding: 'utf8' });
+    assert.match(syncOut, /total=2 updated=1 already_current=1/);
+    assert.equal(
+      fs.readFileSync(path.join(repoProfile, '.browser', 'bin', 'chrome.sh'), 'utf8'),
+      chromeSh
+    );
   } finally {
     fs.rmSync(tmpParent, { recursive: true, force: true });
   }

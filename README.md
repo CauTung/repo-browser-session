@@ -14,7 +14,7 @@ Each project gets its own Chrome process, `--user-data-dir` profile, and CDP por
 
 ## Prerequisites
 
-- **Node.js** `>= 20` (tested on Node `v24.13.0`)
+- **Node.js** `>= 18` (`>= 20` recommended for `node --test`; tested on Node `v24.13.0`)
 - **Google Chrome / Chromium** installed on macOS or Linux
 - **Shared `playwright-core` cache** (installed once, no Chromium download needed — or auto-bootstrapped via `--doctor --bootstrap` / `REPO_BROWSER_AUTO_BOOTSTRAP=1`):
 
@@ -96,23 +96,29 @@ See [references/cdp-driver.md](references/cdp-driver.md) for `connectFocusSafe`,
 
 ```text
 .
+├── .github/workflows/ci.yml          # Cross-platform CI (Ubuntu + macOS)
 ├── SKILL.md                          # Agent skill instructions (<= 120 lines)
 ├── agents/openai.yaml                # Agent UI metadata
 ├── references/cdp-driver.md          # Driver patterns, focus measurements & bulk patterns
+├── templates/
+│   └── chrome.sh                     # Per-repo Chrome launcher template
 ├── scripts/
-│   ├── cdp-connect.mjs               # Shared connectFocusSafe + assertNoAuthChallenge
+│   ├── cdp-connect.mjs               # Shared connectFocusSafe facade (+ --doctor CLI)
+│   ├── lib/                          # Modular env, focus, gates, batch, and doctor helpers
 │   ├── run-cdp-check.mjs             # Low-token CLI runner
 │   ├── scaffold-browser-session.sh   # Per-repo .browser/ scaffolder
 │   └── sync-all-chrome-sh.sh         # Sync .browser/bin/chrome.sh across repos
 └── tests/
-    └── cdp-helpers.test.mjs          # Unit tests (node --test)
+    ├── cdp-helpers.test.mjs          # Unit & regression tests (node --test)
+    └── chrome-sh-and-cli.test.mjs    # chrome.sh lifecycle, focus-guard & CLI tests
 ```
 
 ## Verification & Tests
 
 ```bash
 node --test tests/*.test.mjs
-bash -n scripts/scaffold-browser-session.sh scripts/sync-all-chrome-sh.sh
+bash -n templates/chrome.sh scripts/scaffold-browser-session.sh scripts/sync-all-chrome-sh.sh
+shellcheck templates/chrome.sh scripts/scaffold-browser-session.sh scripts/sync-all-chrome-sh.sh
 ```
 
 ## License

@@ -228,8 +228,8 @@ function printHelp() {
 Options:
   --cdp <url>             CDP endpoint URL (env: CDP_URL, .browser/config.env, default: http://127.0.0.1:9333)
   --url <url>             Target URL to navigate to (env: APP_URL)
-  --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, args })
-  --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, args }
+  --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args })
+  --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args }
   --viewport <spec>       Single viewport: desktop | mobile | WxH (e.g. 1440x900)
   --viewports <csv>       Multiple viewports in one run (e.g. desktop,mobile)
   --expect <selector>     Assert selector exists & is visible (repeatable)
@@ -245,6 +245,7 @@ Options:
   --live                  Assert Live/Production environment (env: TEST_LIVE=1)
   --allow-focus           Allow window focus/resize calls (env: BROWSER_FOCUS=1)
   --allow-login-page      Do not fail on login pages (still blocks on CAPTCHA/challenges)
+  --skip-ownership-check  Skip .browser/bin/chrome.sh port ownership verification (env: BROWSER_SKIP_OWNERSHIP_CHECK=1)
   --wait <event>          domcontentloaded (default) | load | networkidle
   --timeout <ms>          Navigation & assertion timeout in ms (default: 15000)
   --doctor                Check Node, Chrome binary, lsof/ss/curl, playwright-core cache, and .browser/
@@ -258,7 +259,7 @@ Exit codes:
   3  DIRTY_PREVIEW_SESSION (--live gate detected active preview theme or cookie)`);
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     cdp: '',
     url: process.env.APP_URL || '',
@@ -278,6 +279,7 @@ function parseCliArgs(argv) {
     live: process.env.TEST_LIVE === '1',
     allowFocus: process.env.BROWSER_FOCUS === '1',
     allowLoginPage: false,
+    skipOwnershipCheck: process.env.BROWSER_SKIP_OWNERSHIP_CHECK === '1',
     wait: 'domcontentloaded',
     timeout: 15000,
     doctor: false,
@@ -334,10 +336,21 @@ function parseCliArgs(argv) {
       opts.allowFocus = true;
     } else if (a === '--allow-login-page') {
       opts.allowLoginPage = true;
+    } else if (a === '--skip-ownership-check') {
+      opts.skipOwnershipCheck = true;
     } else if (a === '--wait') {
-      opts.wait = argv[++i] ?? 'domcontentloaded';
+      const rawWait = argv[++i] ?? '';
+      if (!['domcontentloaded', 'load', 'networkidle'].includes(rawWait)) {
+        throw new Error(`Invalid --wait "${rawWait}". Expected domcontentloaded, load, or networkidle.`);
+      }
+      opts.wait = rawWait;
     } else if (a === '--timeout') {
-      opts.timeout = Number(argv[++i] ?? 15000) || 15000;
+      const rawTimeout = argv[++i] ?? '';
+      const parsedTimeout = Number(rawTimeout);
+      if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+        throw new Error(`Invalid --timeout "${rawTimeout}". Expected a positive number in milliseconds.`);
+      }
+      opts.timeout = Math.floor(parsedTimeout);
     } else if (a === '--doctor') {
       opts.doctor = true;
     } else if (a === '--bootstrap') {
@@ -353,37 +366,49 @@ function parseCliArgs(argv) {
       }
     }
   }
+  if (opts.format && !['png', 'jpeg', 'jpg'].includes(opts.format)) {
+    throw new Error(`Invalid --format "${opts.format}". Expected png or jpeg.`);
+  }
   return opts;
 }
 
-function resolveEvidenceDir() {
+export function resolveEvidenceDir({ create = true, cwd = process.cwd() } = {}) {
   const customDir = process.env.BROWSER_SCREENSHOT_DIR || process.env.EVIDENCE_DIR;
+  let dir = '';
   if (customDir) {
-    fs.mkdirSync(customDir, { recursive: true });
-    return customDir;
-  }
-  if (process.env.TASK_DIR) {
-    const dir = path.join('tasks', process.env.TASK_DIR, 'evidence', 'screenshots');
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  }
-  if (fs.existsSync('tasks')) {
-    const taskDirs = fs
-      .readdirSync('tasks')
-      .filter(
-        (d) =>
-          !d.startsWith('.') &&
-          fs.statSync(path.join('tasks', d)).isDirectory()
-      );
-    if (taskDirs.length === 1) {
-      const dir = path.join('tasks', taskDirs[0], 'evidence', 'screenshots');
-      fs.mkdirSync(dir, { recursive: true });
-      return dir;
+    dir = customDir;
+  } else if (process.env.TASK_DIR) {
+    dir = path.join(cwd, 'tasks', process.env.TASK_DIR, 'evidence', 'screenshots');
+  } else {
+    const tasksRoot = path.join(cwd, 'tasks');
+    if (fs.existsSync(tasksRoot)) {
+      const taskDirs = fs
+        .readdirSync(tasksRoot, { withFileTypes: true })
+        .filter((entry) => {
+          if (entry.name.startsWith('.')) return false;
+          if (entry.isDirectory()) return true;
+          if (entry.isSymbolicLink()) {
+            try {
+              return fs.statSync(path.join(tasksRoot, entry.name)).isDirectory();
+            } catch {
+              return false;
+            }
+          }
+          return false;
+        })
+        .map((entry) => entry.name);
+      if (taskDirs.length === 1) {
+        dir = path.join(tasksRoot, taskDirs[0], 'evidence', 'screenshots');
+      }
+    }
+    if (!dir) {
+      dir = path.join(cwd, '.browser', 'screenshots');
     }
   }
-  const fallback = path.join('.browser', 'screenshots');
-  fs.mkdirSync(fallback, { recursive: true });
-  return fallback;
+  if (create) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
 }
 
 async function readStdinText() {
@@ -534,18 +559,21 @@ async function runCli(argv) {
     return;
   }
 
-  const hasExplicitCdpOverride = Boolean(opts.cdp || process.env.CDP_URL);
   opts.cdp = resolveCdpUrl(opts.cdp);
-  if (!hasExplicitCdpOverride) {
+  if (!opts.skipOwnershipCheck) {
     const ownership = verifyRepoBrowserOwnership(opts.cdp);
     if (ownership.conflict) {
       throw new Error(
         `Refusing to attach to ${opts.cdp}: port is held by another process (${ownership.output || 'chrome.sh status exit 3'}). Start this repo on a free port with BROWSER_CDP_PORT=<free-port> .browser/bin/chrome.sh start.`
       );
     }
+    if (ownership.unverifiable) {
+      throw new Error(
+        `Refusing to attach to ${opts.cdp}: port ownership could not be verified (${ownership.output || 'chrome.sh status unverifiable'}). Fix lsof/ss/permissions or pass --skip-ownership-check if attaching intentionally.`
+      );
+    }
   }
-  const validWaits = new Set(['domcontentloaded', 'load', 'networkidle']);
-  const waitUntil = validWaits.has(opts.wait) ? opts.wait : 'domcontentloaded';
+  const waitUntil = opts.wait;
 
   const { chromium } = await loadPlaywrightCore();
   const browser = await connectOverCdpSafe(chromium, opts.cdp);
@@ -627,7 +655,13 @@ async function runCli(argv) {
       }
     }
 
-    const evidenceDir = resolveEvidenceDir();
+    let ensuredEvidenceDir = null;
+    const ensureEvidenceDir = () => {
+      if (!ensuredEvidenceDir) {
+        ensuredEvidenceDir = resolveEvidenceDir({ create: true });
+      }
+      return ensuredEvidenceDir;
+    };
     const snapshot = await captureGateSnapshot(page);
     const gate = detectBlockingGateSnapshot({
       ...snapshot,
@@ -637,7 +671,7 @@ async function runCli(argv) {
     if (gate) {
       let screenshotPath = null;
       if (opts.screenshot) {
-        const shot = buildScreenshotPath(evidenceDir, opts.screenshot, '', false, opts.format);
+        const shot = buildScreenshotPath(ensureEvidenceDir(), opts.screenshot, '', false, opts.format);
         screenshotPath = shot.filePath;
         await captureScreenshot(page, cdp, screenshotPath, {
           fullPage: opts.fullPage,
@@ -683,9 +717,16 @@ async function runCli(argv) {
     }
 
     const setViewport = (spec) => applyViewport(page, cdp, spec, state);
+    const checkAuthGate = (gateOpts = {}) =>
+      assertNoAuthChallenge(page, {
+        allowLoginPage: opts.allowLoginPage,
+        throwOnBlock: true,
+        ...gateOpts,
+      });
     let checkResult = null;
     let checkOk = true;
     if (opts.check) {
+      const evidenceDir = ensureEvidenceDir();
       let modPath;
       let tmpCheckPath = null;
       try {
@@ -701,7 +742,15 @@ async function runCli(argv) {
         if (typeof fn !== 'function') {
           throw new Error(`Check module ${opts.check} must export a default or run() function`);
         }
-        checkResult = await fn({ page, ctx, cdp, setViewport, evidenceDir, args: opts.extra });
+        checkResult = await fn({
+          page,
+          ctx,
+          cdp,
+          setViewport,
+          evidenceDir,
+          assertNoAuthChallenge: checkAuthGate,
+          args: opts.extra,
+        });
         if (checkResult && checkResult.ok === false) {
           checkOk = false;
         }
@@ -712,9 +761,21 @@ async function runCli(argv) {
       }
     }
     if (opts.eval) {
+      const evidenceDir = ensureEvidenceDir();
       const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-      const fn = new AsyncFunction('{ page, ctx, cdp, setViewport, evidenceDir, args }', opts.eval);
-      const evalRes = await fn({ page, ctx, cdp, setViewport, evidenceDir, args: opts.extra });
+      const fn = new AsyncFunction(
+        '{ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args }',
+        opts.eval
+      );
+      const evalRes = await fn({
+        page,
+        ctx,
+        cdp,
+        setViewport,
+        evidenceDir,
+        assertNoAuthChallenge: checkAuthGate,
+        args: opts.extra,
+      });
       if (evalRes !== undefined) {
         checkResult = evalRes;
       }
@@ -742,7 +803,7 @@ async function runCli(argv) {
 
       let shotPath = null;
       if (opts.screenshot) {
-        const shot = buildScreenshotPath(evidenceDir, opts.screenshot, vp, multiViewport, opts.format);
+        const shot = buildScreenshotPath(ensureEvidenceDir(), opts.screenshot, vp, multiViewport, opts.format);
         shotPath = shot.filePath;
         await captureScreenshot(page, cdp, shotPath, {
           fullPage: opts.fullPage,
@@ -826,6 +887,22 @@ function isEntrypoint() {
 
 if (isEntrypoint()) {
   runCli(process.argv.slice(2)).catch((err) => {
+    if (
+      err instanceof NeedsManualActionError ||
+      err?.code === 'NEEDS_MANUAL_ACTION' ||
+      err?.exitCode === 2
+    ) {
+      emitResult(
+        err.payload ||
+          err.gate || {
+            status: 'NEEDS_MANUAL_ACTION',
+            reason: 'CAPTCHA_OR_CHALLENGE',
+            detail: truncate(err?.message || String(err), 300),
+          },
+        2
+      );
+      return;
+    }
     emitResult(
       {
         status: 'FAIL',

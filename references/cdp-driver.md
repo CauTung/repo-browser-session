@@ -45,7 +45,7 @@ BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=9499 .browser/bin/chrome.sh start
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --cdp http://127.0.0.1:9499 --url https://store.example.com/ --live --clip '.site-header' --screenshot r1_live_header.png
 
-# Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, args })
+# Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args })
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --url https://store.example.com/products/demo --check ./tmp/atc-flow.mjs
 ```
@@ -87,8 +87,11 @@ try {
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('requestfailed', (r) => errors.push(`${r.method()} ${r.url()} ${r.failure()?.errorText}`));
 
-  const activeTaskDir = process.env.TASK_DIR || (fs.existsSync('tasks') ? fs.readdirSync('tasks').find((d) => !d.startsWith('.') && fs.statSync(path.join('tasks', d)).isDirectory()) : null);
-  const evidenceDir = activeTaskDir ? path.join('tasks', activeTaskDir, 'evidence', 'screenshots') : '.browser/screenshots';
+  const taskDirs = fs.existsSync('tasks')
+    ? fs.readdirSync('tasks', { withFileTypes: true }).filter((e) => !e.name.startsWith('.') && e.isDirectory()).map((e) => e.name)
+    : [];
+  const activeTaskDir = process.env.TASK_DIR || (taskDirs.length === 1 ? taskDirs[0] : null);
+  const evidenceDir = process.env.BROWSER_SCREENSHOT_DIR || (activeTaskDir ? path.join('tasks', activeTaskDir, 'evidence', 'screenshots') : '.browser/screenshots');
   fs.mkdirSync(evidenceDir, { recursive: true });
 
   await setViewport('desktop');
@@ -219,24 +222,11 @@ Measured on Chrome 152 + GNOME Shell 46 (`focus-new-windows: 'strict'`):
 
 So the honest contract: visible focus-safe (`BROWSER_HEADLESS=0`, `--ozone-platform=wayland` on Wayland) + `run-cdp-check.mjs` focus guards is the default so you can watch and solve logins/CAPTCHAs without losing focus; use `--xvfb` when you need full non-headless rendering without any desktop window, or `--headless` (`BROWSER_HEADLESS=1`) when headless is preferred.
 
-## Host network blocks (VN residential ISP)
-
-Symptom: the app is fine but the site resets connections. Two layers: poisoned
-DNS (answers `127.0.0.1`) and an SNI-triggered RST mid-ClientHello. Fix DNS with
-DoT and add a local SNI-splitting SOCKS proxy, keeping the residential IP.
-
-**Proxy bypass flags rot.** A config that worked for weeks can start failing
-silently — the automation then records `network_error` and may write its own
-"paused" flag. Measure the proxy before debugging the browser: run the proxy on
-scratch ports with each candidate strategy and `GET` the blocked URL. Last
-measurement: `--split`, `--disorder`, `--oob`, `--tlsrec` variants worked, every
-`--auto=*` variant failed (the one in use had been `--auto=torst`). Clear a stale
-pause flag only after proving the network is back.
-
 ## Pitfalls
 
-- `contexts()[0]` is the shared profile. With `BROWSER_TMP_PROFILE=1` it is a fresh
-  profile and has no pages — `newPage()` first.
+- `contexts()[0]` is the shared profile. `connectFocusSafe` and `run-cdp-check.mjs` use
+  `selectPrimaryPage()` to reuse the first usable tab or open a background tab via
+  `Target.createTarget` if none exists (avoid calling raw `ctx.newPage()` on a visible window).
 - `browser.close()` only detaches; leave `chrome.sh stop` to the session owner.
 - File downloads and permissions belong to the profile; do not clear them to "reset".
 - Timeouts: 5s for UI assertions is plenty on a local build; a longer wait usually

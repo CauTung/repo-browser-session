@@ -1,5 +1,23 @@
 # Changelog — `repo-browser-session`
 
+## `v1.2.0` — `2026-12-26`
+
+- **Ownership, Portability & Safety Hardening ([templates/chrome.sh](templates/chrome.sh), [scripts/scaffold-browser-session.sh](scripts/scaffold-browser-session.sh), [scripts/sync-all-chrome-sh.sh](scripts/sync-all-chrome-sh.sh), [scripts/lib/env.mjs](scripts/lib/env.mjs)):**
+  - Enforced `verifyRepoBrowserOwnership()` on all loopback CDP URLs (`127.0.0.1`/`localhost`/`[::1]`) even when `--cdp`/`CDP_URL` is passed, skipping non-loopback endpoints and failing closed on both port conflicts (`exit 3`) and `CANNOT VERIFY` (`unverifiable: true`); added explicit `--skip-ownership-check` / `BROWSER_SKIP_OWNERSHIP_CHECK=1` opt-out.
+  - Added `parseShellEnvValue()` so `detectChromeBinary()` correctly unescapes `printf %q` paths containing spaces (e.g. macOS Chrome).
+  - Fixed `scaffold-browser-session.sh . --force` port self-collision by comparing against canonical `$REPO_ABS/.browser/config.env`.
+  - Fixed macOS/BSD portability in `sync-all-chrome-sh.sh` (removed GNU-only `sed \x27` and `sort -z`, narrowed profile prune to `-path '*/.browser/profile'`, and auto-syncs missing `scratch/` in `.browser/.gitignore`).
+  - Hardened `chrome.sh`: added `-ww` to `ps` calls (prevents macOS/BSD 80-col arg truncation), verified active user systemd bus via `systemctl --user show-environment` and routed `systemd-run` output to `.browser/logs/chrome.log`, cleaned up throwaway profiles on `start_xvfb` failure via `fail_start 1`, and terminated launching `session_mains` in `chrome.sh stop`.
+- **Runner & Batch Reliability ([scripts/run-cdp-check.mjs](scripts/run-cdp-check.mjs), [scripts/lib/focus.mjs](scripts/lib/focus.mjs), [scripts/lib/batch.mjs](scripts/lib/batch.mjs)):**
+  - Made `resolveEvidenceDir()` lazy (avoids creating `.browser/screenshots/` when no screenshot/`--check`/`--eval` runs) and resilient to broken symlinks under `tasks/`.
+  - Passed `assertNoAuthChallenge` into `--check` / `--eval` contexts and preserved exit code `2` (`NEEDS_MANUAL_ACTION`) on `NeedsManualActionError`.
+  - Added strict validation for `--wait`, `--timeout`, `--format`, and `applyViewport()`.
+  - Made `runBatch()` checkpoint writes atomic (temp file + rename), scoped `status`/`failedCount` to the current run so `--pilot` is unaffected by stale historical failures, and prevented passing `runBatch()`/`runDoctor()` calls from overwriting a prior non-zero `process.exitCode`.
+- **Modular Architecture, Expanded Tests & CI ([templates/chrome.sh](templates/chrome.sh), [scripts/lib/](scripts/lib/), [tests/chrome-sh-and-cli.test.mjs](tests/chrome-sh-and-cli.test.mjs), [.github/workflows/ci.yml](.github/workflows/ci.yml)):**
+  - Extracted standalone `templates/chrome.sh` shared by both `scaffold-browser-session.sh` and `sync-all-chrome-sh.sh`.
+  - Split `scripts/cdp-connect.mjs` into focused modules under `scripts/lib/` (`env.mjs`, `focus.mjs`, `gates.mjs`, `batch.mjs`, `doctor.mjs`) while keeping `scripts/cdp-connect.mjs` as a 100%-compatible facade.
+  - Added `chrome.sh` lifecycle/conflict/tmp-profile integration tests, `applyNoFocusGuards` tests, `run-cdp-check.mjs` CLI subprocess tests, and GitHub Actions CI across Ubuntu and macOS.
+
 ## `v1.1.0` — `2026-12-18`
 
 - **Shared Auth & Challenge Gate Guard ([scripts/cdp-connect.mjs](scripts/cdp-connect.mjs), [scripts/run-cdp-check.mjs](scripts/run-cdp-check.mjs)):**
@@ -18,7 +36,7 @@
 - **Portability & Runtime Hardening ([scripts/scaffold-browser-session.sh](scripts/scaffold-browser-session.sh), [scripts/sync-all-chrome-sh.sh](scripts/sync-all-chrome-sh.sh), [scripts/cdp-connect.mjs](scripts/cdp-connect.mjs), [scripts/run-cdp-check.mjs](scripts/run-cdp-check.mjs)):**
   - Removed hardcoded project/server paths from `SKILL.md`, `references/cdp-driver.md`, and `sync-all-chrome-sh.sh` (added `BROWSER_SYNC_ROOTS`, `REPO_BROWSER_CACHE_DIR`, `REPO_BROWSER_SKILL_DIR`, `BROWSER_PORT_START`/`BROWSER_PORT_END`).
   - Added `resolveCdpUrl()` auto-reading `<cwd>/.browser/config.env`, `connectOverCdpSafe()` with actionable startup errors, `selectPrimaryPage()` filtering out closed/`devtools://`/`chrome://`/extension tabs, retry on `Execution context was destroyed` in `captureGateSnapshot()`, `cdp.detach()` cleanup in `run-cdp-check.mjs`, and `isCriticalRequestFailure()` filtering noisy third-party beacon errors unless `--strict-3p` is passed.
-  - Hardened `chrome.sh` template (`curl --noproxy '*'` in `cdp()`, `ss` fallback after `lsof` in `listener_lookup()`, `systemd-run --user --collect --unit="chrome-${PORT}-<hash>"` with `reset-failed`, and multi-probe `port_free()`).
+  - Hardened `chrome.sh` template (`curl --noproxy '*'` in `cdp()`, `ss` fallback after `lsof` in `listener_lookup()`, `systemd-run --user --collect --unit="chrome-${PORT}-<hash>"` with `reset-failed`, and multi-probe `port_free()`), added fail-closed `verifyRepoBrowserOwnership()` in `connectFocusSafe()`/`run-cdp-check.mjs`/`runDoctor()`, and added sibling `port_claimed()` avoidance in `scaffold-browser-session.sh`.
 - **Repository & Test Scaffolding ([README.md](README.md), [LICENSE](LICENSE), [.gitignore](.gitignore), [.gitattributes](.gitattributes), [tests/cdp-helpers.test.mjs](tests/cdp-helpers.test.mjs)):**
   - Added repository documentation, MIT license, LF line-ending normalization, ignore rules for `.browser/` and scratch artifacts, and unit tests covering gate detection, live-session checks, and `assertNoAuthChallenge`.
 
