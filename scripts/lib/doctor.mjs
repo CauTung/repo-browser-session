@@ -1,9 +1,18 @@
 /**
  * Environment and repo .browser/ health diagnostics (--doctor [--bootstrap]).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+
+function sha256File(filePath) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
+}
 import {
   bootstrapPlaywrightCache,
   detectChromeBinary,
@@ -63,8 +72,25 @@ export async function runDoctor({
   let portConflict = false;
   let portUnverifiable = false;
   let conflictDetail = '';
+  let chromeShUpToDate = null;
+  let chromeShHash = null;
+  let templateHash = null;
+  const warnings = [];
 
   if (hasBrowserDir && hasChromeSh) {
+    const repoChromeShPath = path.join(cwd, '.browser', 'bin', 'chrome.sh');
+    const templateChromeShPath = path.join(skillDir, 'templates', 'chrome.sh');
+    chromeShHash = sha256File(repoChromeShPath);
+    templateHash = sha256File(templateChromeShPath);
+    if (chromeShHash && templateHash) {
+      chromeShUpToDate = chromeShHash === templateHash;
+      if (!chromeShUpToDate) {
+        warnings.push(
+          `.browser/bin/chrome.sh differs from skill template (repo=${chromeShHash.slice(0, 8)}, template=${templateHash.slice(0, 8)})`
+        );
+      }
+    }
+
     const ownership = verifyRepoBrowserOwnership(cdpUrl, cwd);
     if (ownership.owned) {
       cdpReachable = true;
@@ -115,6 +141,9 @@ export async function runDoctor({
       `Port ownership for ${cdpUrl} could not be verified (${conflictDetail || 'chrome.sh status unverifiable'}); check lsof/ss and permissions`
     );
   }
+  if (chromeShUpToDate === false) {
+    fixes.push(`bash "${path.join(skillDir, 'scripts', 'sync-all-chrome-sh.sh')}" "${cwd}"`);
+  }
 
   const ok = nodeCheck.ok && pw.ok && Boolean(chromePath) && portToolsOk && !portConflict && !portUnverifiable;
   const report = {
@@ -138,12 +167,20 @@ export async function runDoctor({
       exists: hasBrowserDir,
       configEnv: fs.existsSync(path.join(browserDir, 'config.env')),
       chromeSh: hasChromeSh,
+      ...(chromeShUpToDate !== null
+        ? {
+            chromeShUpToDate,
+            chromeShHash: chromeShHash.slice(0, 12),
+            templateHash: templateHash.slice(0, 12),
+          }
+        : {}),
       cdpUrl,
       ...(hasBrowserDir ? { cdpReachable } : {}),
       ...(sessionStatus ? { sessionStatus } : {}),
       ...(portConflict ? { portConflict: true, conflictDetail } : {}),
       ...(portUnverifiable ? { portUnverifiable: true, conflictDetail } : {}),
     },
+    ...(warnings.length > 0 ? { warnings } : {}),
     ...(fixes.length > 0 ? { fixes } : {}),
   };
 

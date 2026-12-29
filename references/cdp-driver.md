@@ -60,7 +60,14 @@ node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
 # Strict actionability check (fails if visible target is disabled or occluded by banner/overlay)
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --url https://store.example.com/products/demo --expect 'button[name=add]' --assert-actionable
+
+# Multi-task routing + machine receipt file for process-task evidence/.probes/
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url https://store.example.com/products/demo --task-dir PROJ-123 \
+  --receipt-out tasks/PROJ-123/evidence/.probes/rbs_check.json --snapshot --screenshot r1_check.png
 ```
+
+For zero-Playwright raw WebSocket CDP clients (including `process-task`'s `_cdp_helper.js`), import directly from `scripts/core.mjs` (`package.json` export `repo-browser-session/core`): `captureA11ySnapshot(cdp, opts)`, `createRefHelpers({ cdp, cdpUrl, cwd })`, `withAnnotatedOverlay(cdp, refs, fn, opts)`, `captureGateSnapshot(cdp)`, `checkSelectorActionability(cdp, selector, opts)`.
 
 ## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
 

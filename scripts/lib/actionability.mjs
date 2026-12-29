@@ -1,7 +1,8 @@
 /**
  * Element actionability, viewport, disabled, and occlusion (elementFromPoint) diagnostics.
- * Shared across CSS selector checks (page.evaluate) and Shadow-DOM CDP objectId checks.
+ * Shared across CSS selector checks (page.evaluate or pure CDP) and Shadow-DOM CDP objectId checks.
  */
+import { evalInCdp, isCdpLike } from './cdp-core.mjs';
 
 export class ActionabilityError extends Error {
   constructor({
@@ -201,10 +202,42 @@ export const ACTIONABILITY_PROBE_SOURCE = `(function(el) {
 })`;
 
 /**
- * Evaluate actionability for the first visible (or first) element matching a CSS selector.
+ * Evaluate actionability for the first visible (or first) element matching a CSS selector
+ * using a pure CDP session ({ send }).
  */
-export async function checkSelectorActionability(page, selector, opts = {}) {
-  const raw = await page.evaluate(
+export async function checkSelectorActionabilityCdp(cdp, selector, opts = {}) {
+  const expr = `(() => {
+    const probeFn = ${ACTIONABILITY_PROBE_SOURCE};
+    const matches = Array.from(document.querySelectorAll(${JSON.stringify(String(selector))}));
+    if (matches.length === 0) {
+      return { count: 0, visible: false, probe: { exists: false } };
+    }
+    const probes = matches.map((el) => probeFn(el));
+    const firstVisible = probes.find((p) => p.exists && p.connected && !p.hidden && !p.zeroSize);
+    return {
+      count: matches.length,
+      visible: Boolean(firstVisible),
+      probe: firstVisible || probes[0],
+    };
+  })()`;
+  const raw = (await evalInCdp(cdp, expr)) || { count: 0, visible: false, probe: { exists: false } };
+  return {
+    selector,
+    count: raw.count,
+    visible: raw.visible,
+    ...classifyActionability(raw.probe, opts),
+  };
+}
+
+/**
+ * Evaluate actionability for the first visible (or first) element matching a CSS selector.
+ * Accepts either a Playwright page or a pure CDP session ({ send }).
+ */
+export async function checkSelectorActionability(pageOrCdp, selector, opts = {}) {
+  if (isCdpLike(pageOrCdp)) {
+    return checkSelectorActionabilityCdp(pageOrCdp, selector, opts);
+  }
+  const raw = await pageOrCdp.evaluate(
     ({ sel, probeSrc }) => {
       // eslint-disable-next-line no-new-func
       const probeFn = new Function(`return (${probeSrc});`)();

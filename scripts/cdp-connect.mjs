@@ -28,16 +28,24 @@ import {
 import {
   assertNoAuthChallenge,
   captureGateSnapshot,
+  captureGateSnapshotCdp,
   detectBlockingGateSnapshot,
+  GATE_SNAPSHOT_EXPRESSION,
   NeedsManualActionError,
 } from './lib/gates.mjs';
 import { runBatch } from './lib/batch.mjs';
 import { runDoctor } from './lib/doctor.mjs';
 import {
+  evalInCdp,
+  getCdpPageUrl,
+  isCdpLike,
+} from './lib/cdp-core.mjs';
+import {
   ACTIONABILITY_PROBE_SOURCE,
   ActionabilityError,
   checkObjectIdActionability,
   checkSelectorActionability,
+  checkSelectorActionabilityCdp,
   classifyActionability,
 } from './lib/actionability.mjs';
 import {
@@ -79,15 +87,21 @@ export {
   applyNoFocusGuards,
   assertNotMinimized,
   NeedsManualActionError,
+  GATE_SNAPSHOT_EXPRESSION,
   detectBlockingGateSnapshot,
   captureGateSnapshot,
+  captureGateSnapshotCdp,
   assertNoAuthChallenge,
   runBatch,
   runDoctor,
+  isCdpLike,
+  evalInCdp,
+  getCdpPageUrl,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
   classifyActionability,
   checkSelectorActionability,
+  checkSelectorActionabilityCdp,
   checkObjectIdActionability,
   INTERACTIVE_ROLES,
   CONTEXT_ROLES,

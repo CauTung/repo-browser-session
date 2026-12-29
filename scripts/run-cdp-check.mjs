@@ -30,10 +30,15 @@ import {
   assertNoAuthChallenge,
   NeedsManualActionError,
   runBatch,
+  isCdpLike,
+  evalInCdp,
+  getCdpPageUrl,
+  captureGateSnapshotCdp,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
   classifyActionability,
   checkSelectorActionability,
+  checkSelectorActionabilityCdp,
   checkObjectIdActionability,
   StaleRefError,
   formatAxTree,
@@ -62,14 +67,19 @@ export {
   selectPrimaryPage,
   connectOverCdpSafe,
   captureGateSnapshot,
+  captureGateSnapshotCdp,
   detectBlockingGateSnapshot,
   assertNoAuthChallenge,
   NeedsManualActionError,
   runBatch,
+  isCdpLike,
+  evalInCdp,
+  getCdpPageUrl,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
   classifyActionability,
   checkSelectorActionability,
+  checkSelectorActionabilityCdp,
   checkObjectIdActionability,
   StaleRefError,
   formatAxTree,
@@ -276,6 +286,8 @@ Options:
   --block-3p              Block common analytics/marketing/chat scripts for faster loads
   --strict-3p             Treat non-blocked 3rd-party request failures as check failures
   --screenshot <file>     Save screenshot filename to task evidence or .browser/screenshots/
+  --task-dir <dir>        Explicit task dir name/path for tasks/<TASK_DIR>/evidence/screenshots/
+  --receipt-out <file>    Write JSON result receipt to file (works for PASS/FAIL/gates)
   --full-page             Capture full-page screenshot when --screenshot is set
   --format <png|jpeg>     Screenshot format (default: png, or inferred from filename)
   --quality <1-100>       JPEG quality (default: 80 when format is jpeg)
@@ -304,6 +316,8 @@ export function parseCliArgs(argv) {
     check: '',
     eval: '',
     screenshot: '',
+    taskDir: process.env.TASK_DIR || '',
+    receiptOut: '',
     fullPage: false,
     format: '',
     quality: 80,
@@ -350,6 +364,10 @@ export function parseCliArgs(argv) {
       opts.eval = argv[++i] ?? '';
     } else if (a === '--screenshot') {
       opts.screenshot = argv[++i] ?? '';
+    } else if (a === '--task-dir') {
+      opts.taskDir = argv[++i] ?? '';
+    } else if (a === '--receipt-out') {
+      opts.receiptOut = argv[++i] ?? '';
     } else if (a === '--full-page') {
       opts.fullPage = true;
     } else if (a === '--format') {
@@ -451,11 +469,17 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-export function resolveEvidenceDir({ create = true, cwd = process.cwd() } = {}) {
+export function resolveEvidenceDir({ create = true, cwd = process.cwd(), taskDir = '' } = {}) {
   const customDir = process.env.BROWSER_SCREENSHOT_DIR || process.env.EVIDENCE_DIR;
   let dir = '';
   if (customDir) {
     dir = customDir;
+  } else if (taskDir) {
+    if (path.isAbsolute(taskDir) || taskDir.includes(path.sep) || taskDir.includes('/')) {
+      dir = path.resolve(cwd, taskDir, 'evidence', 'screenshots');
+    } else {
+      dir = path.join(cwd, 'tasks', taskDir, 'evidence', 'screenshots');
+    }
   } else if (process.env.TASK_DIR) {
     dir = path.join(cwd, 'tasks', process.env.TASK_DIR, 'evidence', 'screenshots');
   } else {
@@ -695,13 +719,24 @@ function addOrigin(originSet, urlStr) {
   }
 }
 
-function emitResult(obj, exitCode) {
+let activeReceiptOut = '';
+
+function writeReceipt(obj, receiptOut) {
+  if (!receiptOut) return;
+  const target = path.resolve(receiptOut);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+}
+
+function emitResult(obj, exitCode, receiptOut = activeReceiptOut) {
+  writeReceipt(obj, receiptOut);
   console.log(JSON.stringify(obj));
   process.exitCode = exitCode;
 }
 
 async function runCli(argv) {
   const opts = parseCliArgs(argv);
+  activeReceiptOut = opts.receiptOut || '';
   if (opts.help) {
     printHelp();
     process.exitCode = 0;
@@ -811,7 +846,7 @@ async function runCli(argv) {
     let ensuredEvidenceDir = null;
     const ensureEvidenceDir = () => {
       if (!ensuredEvidenceDir) {
-        ensuredEvidenceDir = resolveEvidenceDir({ create: true });
+        ensuredEvidenceDir = resolveEvidenceDir({ create: true, taskDir: opts.taskDir });
       }
       return ensuredEvidenceDir;
     };
@@ -1167,7 +1202,12 @@ function isEntrypoint() {
 }
 
 if (isEntrypoint()) {
-  runCli(process.argv.slice(2)).catch((err) => {
+  const rawArgv = process.argv.slice(2);
+  const rIdx = rawArgv.indexOf('--receipt-out');
+  if (rIdx !== -1 && rawArgv[rIdx + 1]) {
+    activeReceiptOut = rawArgv[rIdx + 1];
+  }
+  runCli(rawArgv).catch((err) => {
     if (
       err instanceof NeedsManualActionError ||
       err?.code === 'NEEDS_MANUAL_ACTION' ||

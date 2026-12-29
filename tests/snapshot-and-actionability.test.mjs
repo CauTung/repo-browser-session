@@ -21,7 +21,9 @@ import {
   StaleRefError,
   withAnnotatedOverlay,
 } from '../scripts/cdp-connect.mjs';
-import { parseCliArgs } from '../scripts/run-cdp-check.mjs';
+import { parseCliArgs, resolveEvidenceDir } from '../scripts/run-cdp-check.mjs';
+import * as core from '../scripts/core.mjs';
+import { runDoctor } from '../scripts/cdp-connect.mjs';
 
 async function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -314,6 +316,125 @@ test('parseCliArgs parses new snapshot, diff, annotate, and actionability flags'
 
   assert.throws(() => parseCliArgs(['--snapshot-depth', '-1']), /Invalid --snapshot-depth/);
   assert.throws(() => parseCliArgs(['--snapshot-max-lines', '0']), /Invalid --snapshot-max-lines/);
+});
+
+test('scripts/core.mjs runs pure-CDP ({ send }) with zero Playwright dependency', async () => {
+  assert.equal(core.isCdpLike({ send: async () => ({}) }), true);
+  assert.equal(core.isCdpLike({ send: async () => ({}), evaluate: async () => ({}) }), false);
+
+  const sent = [];
+  const fakeCdp = {
+    async send(method, params) {
+      sent.push({ method, params });
+      if (method === 'Runtime.evaluate') {
+        if (params.expression === 'window.location.href') {
+          return { result: { value: 'https://demo.example.com/' } };
+        }
+        if (params.expression.includes('selectors:')) {
+          return { result: { value: { url: 'https://demo.example.com/', title: 'Demo', bodyTextSample: '', selectors: {} } } };
+        }
+        if (params.expression.includes('querySelectorAll')) {
+          return {
+            result: {
+              value: {
+                count: 1,
+                visible: true,
+                probe: {
+                  exists: true,
+                  connected: true,
+                  hidden: false,
+                  zeroSize: false,
+                  disabled: false,
+                  inViewport: true,
+                  occludedBy: 'div#promo',
+                  clickPoint: { x: 10, y: 10 },
+                  rect: { x: 0, y: 0, w: 40, h: 20 },
+                },
+              },
+            },
+          };
+        }
+        return { result: { value: null } };
+      }
+      if (method === 'Accessibility.getFullAXTree') {
+        return {
+          nodes: [
+            { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
+            { nodeId: '2', role: { value: 'button' }, name: { value: 'Buy' }, backendDOMNodeId: 77 },
+          ],
+        };
+      }
+      if (method === 'DOM.resolveNode') return { object: { objectId: 'obj-77' } };
+      if (method === 'Runtime.callFunctionOn') return { result: { value: { x: 1, y: 2, w: 30, h: 15 } } };
+      return {};
+    },
+  };
+
+  const snap = await core.captureA11ySnapshot(fakeCdp, { modalAware: false });
+  assert.equal(snap.url, 'https://demo.example.com/');
+  assert.match(snap.text, /- button "Buy" \[ref=e1\]/);
+
+  const gate = await core.captureGateSnapshot(fakeCdp);
+  assert.equal(gate.url, 'https://demo.example.com/');
+
+  const act = await core.checkSelectorActionability(fakeCdp, '#buy');
+  assert.equal(act.ok, false);
+  assert.equal(act.occludedBy, 'div#promo');
+
+  const refs = core.createRefHelpers({ cdp: fakeCdp, initialRefs: snap.refs });
+  const refAct = await refs.checkActionability('#buy');
+  assert.equal(refAct.occludedBy, 'div#promo');
+
+  const ann = await core.withAnnotatedOverlay(fakeCdp, snap.refs, async () => 'captured');
+  assert.equal(ann.result, 'captured');
+  assert.equal(ann.annotatedCount, 1);
+  assert.ok(sent.some((c) => c.method === 'Runtime.evaluate' && c.params.expression.includes('__rbs_annotate_overlay__')));
+});
+
+test('resolveEvidenceDir --task-dir, --receipt-out on failure, and runDoctor chrome.sh template drift check', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'rbs-p3p4-'));
+  const prevExitCode = process.exitCode;
+  try {
+    // 1. --task-dir resolves even when multiple task directories exist
+    fs.mkdirSync(path.join(tmpRepo, 'tasks', 'TASK-1', 'evidence'), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, 'tasks', 'TASK-2', 'evidence'), { recursive: true });
+    const dir = resolveEvidenceDir({ create: false, cwd: tmpRepo, taskDir: 'TASK-2' });
+    assert.equal(dir, path.join(tmpRepo, 'tasks', 'TASK-2', 'evidence', 'screenshots'));
+
+    // 2. --receipt-out writes JSON receipt even on CLI FAIL
+    const receiptPath = path.join(tmpRepo, 'tasks', 'TASK-2', 'evidence', '.probes', 'rbs_fail.json');
+    const runnerPath = path.resolve('scripts/run-cdp-check.mjs');
+    const failRes = spawnSync(
+      process.execPath,
+      [runnerPath, '--receipt-out', receiptPath, '--wait', 'bogus'],
+      { cwd: tmpRepo, encoding: 'utf8' }
+    );
+    assert.equal(failRes.status, 1);
+    assert.equal(fs.existsSync(receiptPath), true);
+    const saved = JSON.parse(fs.readFileSync(receiptPath, 'utf8'));
+    assert.equal(saved.status, 'FAIL');
+    assert.match(saved.error, /Invalid --wait/);
+
+    // 3. runDoctor reports chrome.sh template drift as warning + sync fix
+    fs.mkdirSync(path.join(tmpRepo, '.browser', 'bin'), { recursive: true });
+    const chromeShPath = path.join(tmpRepo, '.browser', 'bin', 'chrome.sh');
+    fs.writeFileSync(chromeShPath, '#!/bin/sh\necho outdated\nexit 1\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(tmpRepo, '.browser', 'config.env'), 'BROWSER_PORT=9497\n');
+
+    const docOutdated = await runDoctor({ cwd: tmpRepo, quiet: true });
+    assert.equal(docOutdated.repoBrowser.chromeShUpToDate, false);
+    assert.ok(docOutdated.warnings?.some((w) => /differs from skill template/.test(w)));
+    assert.ok(docOutdated.fixes?.some((f) => /sync-all-chrome-sh\.sh/.test(f)));
+
+    // 4. Matching template reports chromeShUpToDate: true
+    fs.copyFileSync(path.resolve('templates/chrome.sh'), chromeShPath);
+    const docCurrent = await runDoctor({ cwd: tmpRepo, quiet: true });
+    assert.equal(docCurrent.repoBrowser.chromeShUpToDate, true);
+    assert.equal(docCurrent.warnings, undefined);
+  } finally {
+    process.exitCode = prevExitCode;
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });
 
 test('real-browser E2E: snapshot, Shadow DOM ref, password redaction, modal scope, annotate, diff, and occlusion', async (t) => {

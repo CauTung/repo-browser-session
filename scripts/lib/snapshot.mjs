@@ -7,10 +7,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { truncate } from './env.mjs';
+import { getCdpPageUrl, isCdpLike } from './cdp-core.mjs';
 import {
   ActionabilityError,
   checkObjectIdActionability,
   checkSelectorActionability,
+  checkSelectorActionabilityCdp,
 } from './actionability.mjs';
 
 export const INTERACTIVE_ROLES = new Set([
@@ -462,7 +464,8 @@ export async function findScopedBackendNodeId(cdp, selector) {
   return resolveExpressionToBackendNodeId(cdp, expr);
 }
 
-export async function findTopmostModalBackendNodeId(page, cdp) {
+export async function findTopmostModalBackendNodeId(cdpOrPage, maybeCdp) {
+  const cdp = isCdpLike(cdpOrPage) ? cdpOrPage : maybeCdp;
   const expr = `(() => {
     const candidates = Array.from(
       document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]')
@@ -536,11 +539,21 @@ async function collectPasswordBackendNodeIds(cdp) {
 
 /**
  * Capture a compact pure-CDP accessibility snapshot from the active page.
+ * Supports both pure-CDP `(cdp, opts)` and Playwright `(page, cdp, opts)`.
  */
-export async function captureA11ySnapshot(
-  page,
-  cdp,
-  {
+export async function captureA11ySnapshot(cdpOrPage, maybeCdpOrOpts, maybeOpts) {
+  let page = null;
+  let cdp = null;
+  let opts = {};
+  if (isCdpLike(cdpOrPage)) {
+    cdp = cdpOrPage;
+    opts = maybeCdpOrOpts || {};
+  } else {
+    page = cdpOrPage;
+    cdp = maybeCdpOrOpts;
+    opts = maybeOpts || {};
+  }
+  const {
     interactive = true,
     compact = true,
     depth = null,
@@ -548,8 +561,7 @@ export async function captureA11ySnapshot(
     maxChars = 8000,
     scopeSelector = '',
     modalAware = true,
-  } = {}
-) {
+  } = opts;
   let rootBackendNodeId = null;
   let modalScoped = false;
 
@@ -559,7 +571,7 @@ export async function captureA11ySnapshot(
       throw new Error(`Snapshot scope selector "${scopeSelector}" did not match any element.`);
     }
   } else if (modalAware) {
-    const modalId = await findTopmostModalBackendNodeId(page, cdp);
+    const modalId = await findTopmostModalBackendNodeId(cdp);
     if (modalId != null) {
       rootBackendNodeId = modalId;
       modalScoped = true;
@@ -579,9 +591,14 @@ export async function captureA11ySnapshot(
     passwordBackendNodeIds,
   });
 
+  const url =
+    page && typeof page.url === 'function'
+      ? page.url()
+      : await getCdpPageUrl(cdp);
+
   return {
     ...formatted,
-    url: typeof page.url === 'function' ? page.url() : '',
+    url,
     modalScoped,
     capturedAt: new Date().toISOString(),
   };
@@ -589,9 +606,10 @@ export async function captureA11ySnapshot(
 
 /**
  * Create focus-safe @eN ref resolution, clickRef, fillRef, and checkActionability helpers.
+ * `page` is optional — when omitted, CSS selector checks run over pure CDP.
  */
 export function createRefHelpers({
-  page,
+  page = null,
   cdp,
   cdpUrl = '',
   cwd = process.cwd(),
@@ -657,7 +675,9 @@ export function createRefHelpers({
         await handle.release();
       }
     }
-    return checkSelectorActionability(page, str, opts);
+    return page
+      ? checkSelectorActionability(page, str, opts)
+      : checkSelectorActionabilityCdp(cdp, str, opts);
   };
 
   const clickRef = async (refStr, { force = false, scrollIntoView = true } = {}) => {

@@ -2,6 +2,7 @@
  * Login, storefront password, BigCommerce preview-code, and CAPTCHA/challenge gate detection.
  */
 import { truncate } from './env.mjs';
+import { evalInCdp, isCdpLike } from './cdp-core.mjs';
 
 export class NeedsManualActionError extends Error {
   constructor(payload) {
@@ -138,10 +139,91 @@ export function detectBlockingGateSnapshot({
   return null;
 }
 
+export const GATE_SNAPSHOT_EXPRESSION = `(() => {
+  const has = (sel) => Boolean(document.querySelector(sel));
+  const isVisibleWidget = (el) => {
+    if (!el || el.closest('.grecaptcha-badge')) return false;
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const captchaNodes = Array.from(
+    document.querySelectorAll(
+      'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, iframe[src*="hcaptcha.com"], .h-captcha, iframe[src*="recaptcha"], .g-recaptcha'
+    )
+  );
+  const bodyText = (document.body?.innerText || '').trim();
+  const hasStorefrontLandmarks =
+    Boolean(
+      document.querySelector(
+        'header, nav, main, [data-product-form], form[action*="/cart/add"], .productView, .product-form'
+      )
+    ) && bodyText.length >= 1200;
+
+  return {
+    url: window.location.href,
+    title: document.title || '',
+    bodyTextSample: bodyText.slice(0, 600),
+    selectors: {
+      hasChallengeForm: has(
+        'form[action*="/challenge"], #challenge-form, #cf-challenge-running, .cf-challenge-container'
+      ),
+      hasTurnstile: has(
+        'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], .cf-turnstile'
+      ),
+      hasVisibleCaptchaWidget: captchaNodes.some(isVisibleWidget),
+      hasHCaptcha: has(
+        'iframe[src*="hcaptcha.com"], .h-captcha, textarea[name="h-captcha-response"]'
+      ),
+      hasRecaptcha: has(
+        'iframe[src*="recaptcha"], .g-recaptcha, textarea[name="g-recaptcha-response"]'
+      ),
+      hasCfChallenge: has('#challenge-form, #cf-challenge-running, .cf-challenge-container'),
+      hasShopifyPasswordForm:
+        has(
+          'form[action="/password"], form#login_form[action*="password"], input[name="password"][id="password"]'
+        ) && Boolean(window.Shopify),
+      hasBcPreviewCodeForm: has(
+        'form[action*="preview-code"], input[name="preview_code"], input[name="bc_preview_code"], input[name="guestTkn"]'
+      ),
+      hasPasswordInput: has('input[type="password"]'),
+      hasStorefrontLandmarks,
+    },
+  };
+})()`;
+
 /**
- * Capture DOM/URL snapshot from a Playwright page for gate detection.
+ * Capture DOM/URL snapshot from a pure CDP session ({ send }) for gate detection.
  */
-export async function captureGateSnapshot(page) {
+export async function captureGateSnapshotCdp(cdp) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await evalInCdp(cdp, GATE_SNAPSHOT_EXPRESSION);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (
+        attempt < 3 &&
+        /Execution context was destroyed|Cannot find context with specified id/i.test(msg)
+      ) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * Capture DOM/URL snapshot from a Playwright page OR a pure CDP session ({ send }) for gate detection.
+ */
+export async function captureGateSnapshot(pageOrCdp) {
+  if (isCdpLike(pageOrCdp)) {
+    return captureGateSnapshotCdp(pageOrCdp);
+  }
+  const page = pageOrCdp;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       return await page.evaluate(() => {
