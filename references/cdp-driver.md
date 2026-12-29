@@ -45,14 +45,26 @@ BROWSER_TMP_PROFILE=1 BROWSER_CDP_PORT=9499 .browser/bin/chrome.sh start
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --cdp http://127.0.0.1:9499 --url https://store.example.com/ --live --clip '.site-header' --screenshot r1_live_header.png
 
-# Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args })
+# Custom multi-step flow module from file or stdin ('-') exporting default/run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args })
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --url https://store.example.com/products/demo --check ./tmp/atc-flow.mjs
+
+# Compact pure-CDP A11y snapshot with @eN refs (Shadow DOM & topmost modal aware) + annotated screenshot
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url https://store.example.com/products/demo --snapshot --annotate --screenshot r1_annotated.jpg --format jpeg
+
+# Single-shot ref interaction + before/after snapshot diff (ignores pure [ref=eN] renumbering)
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --eval "await clickRef('@e1');" --diff-snapshot
+
+# Strict actionability check (fails if visible target is disabled or occluded by banner/overlay)
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url https://store.example.com/products/demo --expect 'button[name=add]' --assert-actionable
 ```
 
 ## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
 
-When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session` (or `REPO_BROWSER_CACHE_DIR`), auto-reads `<cwd>/.browser/config.env` when `cdpUrl` is omitted, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), supports `{ defaultTimeout }` (`page.setDefaultTimeout`), exposes `assertNoAuthChallenge()` (exits `2` with `NEEDS_MANUAL_ACTION` on login/CAPTCHA/challenge pages), and cleans up on `close()`:
+When you need a standalone Node ESM script (e.g. looping across many URLs or custom CDP work), import `connectFocusSafe` from `cdp-connect.mjs`. It auto-resolves `~/.cache/repo-browser-session` (or `REPO_BROWSER_CACHE_DIR`), auto-reads `<cwd>/.browser/config.env` when `cdpUrl` is omitted, applies all focus-safe guards (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> background tab, `bringToFront` -> no-op + focus emulation, `window.focus` neutralized), supports `{ defaultTimeout }` (`page.setDefaultTimeout`), exposes `assertNoAuthChallenge()` (exits `2` with `NEEDS_MANUAL_ACTION` on login/CAPTCHA/challenge pages), plus pure-CDP ref/actionability helpers (`captureSnapshot`, `diffSnapshot`, `resolveRef`, `clickRef`, `fillRef`, `checkActionability`, `withAnnotatedOverlay`; throws `StaleRefError` on detached/navigated refs and `ActionabilityError` on disabled/occluded targets unless `{ force: true }`), and cleans up on `close()`:
 
 ```js
 import fs from 'node:fs';

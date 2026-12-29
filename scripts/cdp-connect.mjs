@@ -33,6 +33,33 @@ import {
 } from './lib/gates.mjs';
 import { runBatch } from './lib/batch.mjs';
 import { runDoctor } from './lib/doctor.mjs';
+import {
+  ACTIONABILITY_PROBE_SOURCE,
+  ActionabilityError,
+  checkObjectIdActionability,
+  checkSelectorActionability,
+  classifyActionability,
+} from './lib/actionability.mjs';
+import {
+  captureA11ySnapshot,
+  CONTEXT_ROLES,
+  createRefHelpers,
+  diffSnapshots,
+  findScopedBackendNodeId,
+  findTopmostModalBackendNodeId,
+  formatAxTree,
+  INTERACTIVE_ROLES,
+  loadSnapshotState,
+  normalizeRefKey,
+  resolveSnapshotStatePath,
+  saveSnapshotState,
+  StaleRefError,
+} from './lib/snapshot.mjs';
+import {
+  collectRefBoxes,
+  OVERLAY_ID,
+  withAnnotatedOverlay,
+} from './lib/annotate.mjs';
 
 export {
   truncate,
@@ -57,6 +84,27 @@ export {
   assertNoAuthChallenge,
   runBatch,
   runDoctor,
+  ActionabilityError,
+  ACTIONABILITY_PROBE_SOURCE,
+  classifyActionability,
+  checkSelectorActionability,
+  checkObjectIdActionability,
+  INTERACTIVE_ROLES,
+  CONTEXT_ROLES,
+  StaleRefError,
+  normalizeRefKey,
+  formatAxTree,
+  resolveSnapshotStatePath,
+  saveSnapshotState,
+  loadSnapshotState,
+  diffSnapshots,
+  findScopedBackendNodeId,
+  findTopmostModalBackendNodeId,
+  captureA11ySnapshot,
+  createRefHelpers,
+  OVERLAY_ID,
+  collectRefBoxes,
+  withAnnotatedOverlay,
 };
 
 /**
@@ -139,6 +187,59 @@ export async function connectFocusSafe(
       await browser.close().catch(() => {});
     };
 
+    const refHelpers = createRefHelpers({ page, cdp, cdpUrl: resolvedCdpUrl, cwd });
+
+    const captureSnapshot = async (snapOpts = {}) => {
+      const snap = await captureA11ySnapshot(page, cdp, snapOpts);
+      refHelpers.setRefs(snap.refs);
+      if (snapOpts.save !== false) {
+        saveSnapshotState(refHelpers.statePath, {
+          url: snap.url,
+          capturedAt: snap.capturedAt,
+          modalScoped: snap.modalScoped,
+          text: snap.text,
+          refs: snap.refs,
+        });
+      }
+      return snap;
+    };
+
+    const diffSnapshot = async (diffOpts = {}) => {
+      let baselineText = null;
+      let mode = 'initial';
+      if (typeof diffOpts.baselineText === 'string') {
+        baselineText = diffOpts.baselineText;
+        mode = 'baseline';
+      } else if (diffOpts.baselineFile) {
+        baselineText = fs.readFileSync(path.resolve(diffOpts.baselineFile), 'utf8');
+        mode = 'baseline';
+      } else {
+        const prev = loadSnapshotState(refHelpers.statePath);
+        if (prev && typeof prev.text === 'string') {
+          baselineText = prev.text;
+          mode = 'previous';
+        }
+      }
+      const snapshot = await captureSnapshot(diffOpts);
+      if (baselineText === null) {
+        return {
+          mode,
+          changed: false,
+          added: 0,
+          removed: 0,
+          text: '',
+          truncated: false,
+          snapshot,
+          note: 'No previous snapshot baseline; saved current snapshot.',
+        };
+      }
+      const diff = diffSnapshots(baselineText, snapshot.text, {
+        maxLines: diffOpts.diffMaxLines ?? diffOpts.maxLines ?? 120,
+        maxChars: diffOpts.diffMaxChars ?? 6000,
+      });
+      return { mode, ...diff, snapshot };
+    };
+
     return {
       browser,
       ctx,
@@ -156,6 +257,13 @@ export async function connectFocusSafe(
             await close().catch(() => {});
           },
         }),
+      captureSnapshot,
+      diffSnapshot,
+      resolveRef: refHelpers.resolveRef,
+      clickRef: refHelpers.clickRef,
+      fillRef: refHelpers.fillRef,
+      checkActionability: refHelpers.checkActionability,
+      withAnnotatedOverlay: (refs, fn, o) => withAnnotatedOverlay(page, cdp, refs, fn, o),
       close,
     };
   } catch (err) {

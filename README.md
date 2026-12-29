@@ -8,8 +8,8 @@ Each project gets its own Chrome process, `--user-data-dir` profile, and CDP por
 
 - **Per-repo isolated Chrome (`chrome.sh`)**: Starts, verifies ownership (`PID` + exact `--user-data-dir` + `--remote-debugging-port`), stops, and checks focus (`front` on macOS).
 - **Focus-safe by default**: Uses `--ozone-platform=wayland` (Linux) / `open -g` focus restore (macOS) / `--xvfb` virtual display, and neutralizes Playwright's focus-stealing CDP calls (`setViewportSize` -> `Emulation.setDeviceMetricsOverride`, `newPage` -> `Target.createTarget({ background: true })`, `bringToFront` -> no-op + `Emulation.setFocusEmulationEnabled`, `window.focus` neutralized).
-- **Low-token CDP runner (`scripts/run-cdp-check.mjs`)**: Single-command navigation, gate detection, multi-viewport layout checks (`--viewports desktop,mobile`), `--assert-no-overflow`, `--block-3p`, `--expect`, `--inspect`, `--live` preview-session enforcement, `--eval`, `--check <file|->`, and screenshot capture returning one compact JSON line.
-- **Shared driver helper (`scripts/cdp-connect.mjs`)**: Exports `connectFocusSafe` (with optional `defaultTimeout` and `assertNoAuthChallenge()`) so standalone scripts share the same focus-safe guards and `NEEDS_MANUAL_ACTION` (exit code `2`) challenge detection.
+- **Low-token CDP runner (`scripts/run-cdp-check.mjs`)**: Single-command navigation, gate detection, multi-viewport layout checks (`--viewports desktop,mobile`), `--assert-no-overflow`, `--assert-actionable`, `--block-3p`, `--expect` (with occlusion/disabled failure diagnostics), `--inspect` (with `actionable` status), `--snapshot` (pure-CDP a11y tree + `@eN` refs, Shadow DOM & topmost modal aware, password redacted), `--diff-snapshot` (ref-renumbering-aware before/after or baseline diff), `--annotate` (Shadow-DOM ref overlay on screenshots), `--live` preview-session enforcement, `--eval`, `--check <file|->`, and screenshot capture returning one compact JSON line.
+- **Shared driver helper (`scripts/cdp-connect.mjs`)**: Exports `connectFocusSafe` (with `defaultTimeout`, `assertNoAuthChallenge()`, `captureSnapshot`, `diffSnapshot`, `resolveRef`, `clickRef`, `fillRef`, `checkActionability`, and `withAnnotatedOverlay`) so standalone scripts share the same focus-safe guards, per-port `@eN` ref state (`.browser/logs/snapshot.<port>.json`), and `NEEDS_MANUAL_ACTION` (exit code `2`) challenge detection.
 - **Throwaway Live sessions (`BROWSER_TMP_PROFILE=1`)**: Tests Live/Production environments on a clean temp profile without wiping persistent logins or `cf_clearance` in `.browser/profile`.
 
 ## Prerequisites
@@ -104,13 +104,14 @@ See [references/cdp-driver.md](references/cdp-driver.md) for `connectFocusSafe`,
 │   └── chrome.sh                     # Per-repo Chrome launcher template
 ├── scripts/
 │   ├── cdp-connect.mjs               # Shared connectFocusSafe facade (+ --doctor CLI)
-│   ├── lib/                          # Modular env, focus, gates, batch, and doctor helpers
+│   ├── lib/                          # Modular env, focus, gates, batch, doctor, snapshot, actionability, and annotate helpers
 │   ├── run-cdp-check.mjs             # Low-token CLI runner
 │   ├── scaffold-browser-session.sh   # Per-repo .browser/ scaffolder
 │   └── sync-all-chrome-sh.sh         # Sync .browser/bin/chrome.sh across repos
 └── tests/
     ├── cdp-helpers.test.mjs          # Unit & regression tests (node --test)
-    └── chrome-sh-and-cli.test.mjs    # chrome.sh lifecycle, focus-guard & CLI tests
+    ├── chrome-sh-and-cli.test.mjs    # chrome.sh lifecycle, focus-guard & CLI tests
+    └── snapshot-and-actionability.test.mjs # Snapshot, diff, refs, annotate, occlusion & E2E tests
 ```
 
 ## Verification & Tests

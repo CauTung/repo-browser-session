@@ -97,6 +97,21 @@ test('cdp-connect.mjs and run-cdp-check.mjs preserve full public export surface'
     'connectFocusSafe',
     'runBatch',
     'runDoctor',
+    'ActionabilityError',
+    'classifyActionability',
+    'checkSelectorActionability',
+    'checkObjectIdActionability',
+    'StaleRefError',
+    'normalizeRefKey',
+    'formatAxTree',
+    'resolveSnapshotStatePath',
+    'saveSnapshotState',
+    'loadSnapshotState',
+    'diffSnapshots',
+    'captureA11ySnapshot',
+    'createRefHelpers',
+    'collectRefBoxes',
+    'withAnnotatedOverlay',
   ];
   for (const name of expectedConnectExports) {
     assert.equal(typeof cdpConnect[name], 'function', `cdp-connect missing export ${name}`);
@@ -113,6 +128,14 @@ test('cdp-connect.mjs and run-cdp-check.mjs preserve full public export surface'
     'isCriticalRequestFailure',
     'parseCliArgs',
     'resolveEvidenceDir',
+    'ActionabilityError',
+    'classifyActionability',
+    'StaleRefError',
+    'formatAxTree',
+    'diffSnapshots',
+    'captureA11ySnapshot',
+    'createRefHelpers',
+    'withAnnotatedOverlay',
   ];
   for (const name of expectedRunnerExports) {
     assert.equal(typeof runCdpCheck[name], 'function', `run-cdp-check missing export ${name}`);
@@ -253,6 +276,10 @@ test('run-cdp-check.mjs CLI validates flags, reports JSON errors, and enforces o
     assert.equal(helpRes.status, 0);
     assert.match(helpRes.stdout, /--skip-ownership-check/);
     assert.match(helpRes.stdout, /assertNoAuthChallenge/);
+    assert.match(helpRes.stdout, /--snapshot/);
+    assert.match(helpRes.stdout, /--diff-snapshot/);
+    assert.match(helpRes.stdout, /--annotate/);
+    assert.match(helpRes.stdout, /--assert-actionable/);
 
     // 2. Invalid --wait returns JSON FAIL, exit 1, and does NOT create .browser/
     const badWait = spawnSync(process.execPath, [runnerPath, '--wait', 'bogus'], {

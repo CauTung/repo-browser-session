@@ -30,6 +30,20 @@ import {
   assertNoAuthChallenge,
   NeedsManualActionError,
   runBatch,
+  ActionabilityError,
+  ACTIONABILITY_PROBE_SOURCE,
+  classifyActionability,
+  checkSelectorActionability,
+  checkObjectIdActionability,
+  StaleRefError,
+  formatAxTree,
+  resolveSnapshotStatePath,
+  saveSnapshotState,
+  loadSnapshotState,
+  diffSnapshots,
+  captureA11ySnapshot,
+  createRefHelpers,
+  withAnnotatedOverlay,
 } from './cdp-connect.mjs';
 
 export {
@@ -52,6 +66,20 @@ export {
   assertNoAuthChallenge,
   NeedsManualActionError,
   runBatch,
+  ActionabilityError,
+  ACTIONABILITY_PROBE_SOURCE,
+  classifyActionability,
+  checkSelectorActionability,
+  checkObjectIdActionability,
+  StaleRefError,
+  formatAxTree,
+  resolveSnapshotStatePath,
+  saveSnapshotState,
+  loadSnapshotState,
+  diffSnapshots,
+  captureA11ySnapshot,
+  createRefHelpers,
+  withAnnotatedOverlay,
 };
 
 const MAX_ITEMS = 15;
@@ -228,13 +256,23 @@ function printHelp() {
 Options:
   --cdp <url>             CDP endpoint URL (env: CDP_URL, .browser/config.env, default: http://127.0.0.1:9333)
   --url <url>             Target URL to navigate to (env: APP_URL)
-  --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args })
-  --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args }
+  --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args })
+  --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args }
   --viewport <spec>       Single viewport: desktop | mobile | WxH (e.g. 1440x900)
   --viewports <csv>       Multiple viewports in one run (e.g. desktop,mobile)
   --expect <selector>     Assert selector exists & is visible (repeatable)
-  --inspect <selector>    Extract compact count/visible/text/rect for selector (repeatable)
+  --inspect <selector>    Extract compact count/visible/text/rect/actionable for selector (repeatable)
+  --assert-actionable     Also fail --expect if a visible target is disabled or occluded
   --assert-no-overflow    Fail if scrollWidth > innerWidth + 1 on any tested viewport
+  --snapshot              Capture compact interactive a11y snapshot with @eN refs (auto modal scope)
+  --snapshot-full         Implies --snapshot; include headings/landmarks/status/text context roles
+  --snapshot-scope <sel>  Scope snapshot to a CSS selector instead of full page / modal
+  --snapshot-depth <n>    Limit snapshot tree depth (non-negative integer)
+  --snapshot-max-lines <n> Limit snapshot lines (default: 120)
+  --no-modal-scope        Disable automatic topmost aria-modal dialog scoping
+  --diff-snapshot         Diff before/after (--eval/--check) or vs --baseline / previous port snapshot
+  --baseline <file>       Baseline snapshot text file for --diff-snapshot
+  --annotate              Draw @eN bounding-box labels onto --screenshot (removed in finally)
   --block-3p              Block common analytics/marketing/chat scripts for faster loads
   --strict-3p             Treat non-blocked 3rd-party request failures as check failures
   --screenshot <file>     Save screenshot filename to task evidence or .browser/screenshots/
@@ -274,6 +312,16 @@ export function parseCliArgs(argv) {
     expect: [],
     inspect: [],
     assertNoOverflow: false,
+    assertActionable: false,
+    snapshot: false,
+    snapshotFull: false,
+    snapshotScope: '',
+    snapshotDepth: null,
+    snapshotMaxLines: 120,
+    modalAware: true,
+    diffSnapshot: false,
+    baseline: '',
+    annotate: false,
     block3p: false,
     strict3p: false,
     live: process.env.TEST_LIVE === '1',
@@ -326,6 +374,37 @@ export function parseCliArgs(argv) {
       if (sel) opts.inspect.push(sel);
     } else if (a === '--assert-no-overflow') {
       opts.assertNoOverflow = true;
+    } else if (a === '--assert-actionable') {
+      opts.assertActionable = true;
+    } else if (a === '--snapshot') {
+      opts.snapshot = true;
+    } else if (a === '--snapshot-full') {
+      opts.snapshot = true;
+      opts.snapshotFull = true;
+    } else if (a === '--snapshot-scope') {
+      opts.snapshotScope = argv[++i] ?? '';
+    } else if (a === '--snapshot-depth') {
+      const rawDepth = argv[++i] ?? '';
+      const parsedDepth = Number(rawDepth);
+      if (!Number.isInteger(parsedDepth) || parsedDepth < 0) {
+        throw new Error(`Invalid --snapshot-depth "${rawDepth}". Expected a non-negative integer.`);
+      }
+      opts.snapshotDepth = parsedDepth;
+    } else if (a === '--snapshot-max-lines') {
+      const rawMax = argv[++i] ?? '';
+      const parsedMax = Number(rawMax);
+      if (!Number.isInteger(parsedMax) || parsedMax <= 0) {
+        throw new Error(`Invalid --snapshot-max-lines "${rawMax}". Expected a positive integer.`);
+      }
+      opts.snapshotMaxLines = parsedMax;
+    } else if (a === '--no-modal-scope') {
+      opts.modalAware = false;
+    } else if (a === '--diff-snapshot') {
+      opts.diffSnapshot = true;
+    } else if (a === '--baseline') {
+      opts.baseline = argv[++i] ?? '';
+    } else if (a === '--annotate') {
+      opts.annotate = true;
     } else if (a === '--block-3p') {
       opts.block3p = true;
     } else if (a === '--strict-3p') {
@@ -440,9 +519,16 @@ async function detectPlatformSummary(page) {
   });
 }
 
-async function measureViewportState(page, expectList, inspectList) {
-  return page.evaluate(
-    ({ expectSelectors, inspectSelectors }) => {
+async function measureViewportState(
+  page,
+  expectList,
+  inspectList,
+  { assertActionable = false } = {}
+) {
+  const raw = await page.evaluate(
+    ({ expectSelectors, inspectSelectors, probeSrc }) => {
+      // eslint-disable-next-line no-new-func
+      const probeFn = new Function(`return (${probeSrc});`)();
       const docEl = document.documentElement;
       const innerWidth = window.innerWidth;
       const scrollWidth = docEl ? docEl.scrollWidth : innerWidth;
@@ -462,17 +548,29 @@ async function measureViewportState(page, expectList, inspectList) {
         return r.width > 0 && r.height > 0;
       };
 
+      const pickProbe = (matches) => {
+        if (matches.length === 0) return { exists: false };
+        const probes = matches.map((el) => probeFn(el));
+        const vis = probes.find((p) => p.exists && p.connected && !p.hidden && !p.zeroSize);
+        return vis || probes[0];
+      };
+
       const failedExpectations = [];
+      const expectProbes = [];
       for (const sel of expectSelectors) {
         const matches = Array.from(document.querySelectorAll(sel));
-        if (matches.length === 0 || !matches.some(isVisible)) {
+        const visible = matches.some(isVisible);
+        const probe = pickProbe(matches);
+        if (matches.length === 0 || !visible) {
           failedExpectations.push(sel);
         }
+        expectProbes.push({ selector: sel, visible, probe });
       }
 
       const inspected = inspectSelectors.map((sel) => {
         const matches = Array.from(document.querySelectorAll(sel));
         const first = matches.find(isVisible) || matches[0] || null;
+        const probe = pickProbe(matches);
         const r = first ? first.getBoundingClientRect() : null;
         return {
           selector: sel,
@@ -480,6 +578,7 @@ async function measureViewportState(page, expectList, inspectList) {
           visible: matches.some(isVisible),
           text: first ? (first.innerText || first.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '',
           rect: r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } : null,
+          probe,
         };
       });
 
@@ -491,11 +590,65 @@ async function measureViewportState(page, expectList, inspectList) {
           brokenImages,
         },
         failedExpectations,
+        expectProbes,
         inspected,
       };
     },
-    { expectSelectors: expectList, inspectSelectors: inspectList }
+    {
+      expectSelectors: expectList,
+      inspectSelectors: inspectList,
+      probeSrc: ACTIONABILITY_PROBE_SOURCE,
+    }
   );
+
+  const expectDiagnostics = [];
+  const failedActionability = [];
+  for (const item of raw.expectProbes) {
+    const cls = classifyActionability(item.probe, { requireInViewport: false });
+    if (!item.visible) {
+      expectDiagnostics.push({
+        selector: item.selector,
+        reasons: cls.reasons,
+        ...(cls.occludedBy ? { occludedBy: cls.occludedBy } : {}),
+        ...(cls.rect ? { rect: cls.rect } : {}),
+      });
+    } else if (assertActionable && (cls.disabled || cls.occludedBy)) {
+      const reasons = cls.reasons.filter((r) => r === 'disabled' || r === 'occluded_by');
+      failedActionability.push(item.selector);
+      expectDiagnostics.push({
+        selector: item.selector,
+        reasons,
+        ...(cls.occludedBy ? { occludedBy: cls.occludedBy } : {}),
+        ...(cls.rect ? { rect: cls.rect } : {}),
+      });
+    }
+  }
+
+  const inspected = raw.inspected.map((entry) => {
+    const cls = classifyActionability(entry.probe, { requireInViewport: false });
+    return {
+      selector: entry.selector,
+      count: entry.count,
+      visible: entry.visible,
+      text: entry.text,
+      rect: entry.rect,
+      actionable: {
+        ok: cls.ok,
+        reasons: cls.reasons,
+        occludedBy: cls.occludedBy,
+        inViewport: cls.inViewport,
+        disabled: cls.disabled,
+      },
+    };
+  });
+
+  return {
+    layout: raw.layout,
+    failedExpectations: raw.failedExpectations,
+    failedActionability,
+    expectDiagnostics,
+    inspected,
+  };
 }
 
 function buildScreenshotPath(evidenceDir, baseName, viewportLabel, multiViewport, formatOpt) {
@@ -723,6 +876,47 @@ async function runCli(argv) {
         throwOnBlock: true,
         ...gateOpts,
       });
+
+    const refHelpers = createRefHelpers({ page, cdp, cdpUrl: opts.cdp });
+    const baseSnapshotOpts = {
+      interactive: !opts.snapshotFull,
+      compact: true,
+      depth: opts.snapshotDepth,
+      maxLines: opts.snapshotMaxLines,
+      scopeSelector: opts.snapshotScope,
+      modalAware: opts.modalAware,
+    };
+    const takeSnapshot = async (overrideOpts = {}) => {
+      const snap = await captureA11ySnapshot(page, cdp, {
+        ...baseSnapshotOpts,
+        ...overrideOpts,
+      });
+      refHelpers.setRefs(snap.refs);
+      if (overrideOpts.save !== false) {
+        saveSnapshotState(refHelpers.statePath, {
+          url: snap.url,
+          capturedAt: snap.capturedAt,
+          modalScoped: snap.modalScoped,
+          text: snap.text,
+          refs: snap.refs,
+        });
+      }
+      return snap;
+    };
+
+    let beforeSnap = null;
+    if (opts.diffSnapshot && (opts.check || opts.eval)) {
+      beforeSnap = await takeSnapshot({ save: false });
+    }
+
+    const helperCtx = {
+      captureSnapshot: takeSnapshot,
+      ref: refHelpers.resolveRef,
+      clickRef: refHelpers.clickRef,
+      fillRef: refHelpers.fillRef,
+      checkActionability: refHelpers.checkActionability,
+    };
+
     let checkResult = null;
     let checkOk = true;
     if (opts.check) {
@@ -749,6 +943,7 @@ async function runCli(argv) {
           setViewport,
           evidenceDir,
           assertNoAuthChallenge: checkAuthGate,
+          ...helperCtx,
           args: opts.extra,
         });
         if (checkResult && checkResult.ok === false) {
@@ -764,7 +959,7 @@ async function runCli(argv) {
       const evidenceDir = ensureEvidenceDir();
       const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
       const fn = new AsyncFunction(
-        '{ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, args }',
+        '{ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args }',
         opts.eval
       );
       const evalRes = await fn({
@@ -774,6 +969,7 @@ async function runCli(argv) {
         setViewport,
         evidenceDir,
         assertNoAuthChallenge: checkAuthGate,
+        ...helperCtx,
         args: opts.extra,
       });
       if (evalRes !== undefined) {
@@ -784,11 +980,56 @@ async function runCli(argv) {
       }
     }
 
+    let finalSnap = null;
+    let diffReport = null;
+    if (opts.diffSnapshot) {
+      if (beforeSnap) {
+        finalSnap = await takeSnapshot();
+        diffReport = {
+          mode: 'before-after',
+          ...diffSnapshots(beforeSnap.text, finalSnap.text),
+        };
+      } else {
+        let baselineText = null;
+        let mode = 'initial';
+        if (opts.baseline) {
+          baselineText = fs.readFileSync(path.resolve(opts.baseline), 'utf8');
+          mode = 'baseline';
+        } else {
+          const prev = loadSnapshotState(refHelpers.statePath);
+          if (prev && typeof prev.text === 'string') {
+            baselineText = prev.text;
+            mode = 'previous';
+          }
+        }
+        finalSnap = await takeSnapshot();
+        if (baselineText === null) {
+          diffReport = {
+            mode,
+            changed: false,
+            added: 0,
+            removed: 0,
+            text: '',
+            truncated: false,
+            note: 'No previous snapshot baseline; saved current snapshot.',
+          };
+        } else {
+          diffReport = {
+            mode,
+            ...diffSnapshots(baselineText, finalSnap.text),
+          };
+        }
+      }
+    } else if (opts.snapshot) {
+      finalSnap = await takeSnapshot();
+    }
+
     const viewportTargets = opts.viewports.length > 0 ? opts.viewports : [''];
     const multiViewport = viewportTargets.length > 1;
     const viewportReports = [];
     const screenshots = [];
     let anyFailedExpect = false;
+    let anyActionabilityFail = false;
     let anyOverflowFail = false;
 
     for (let idx = 0; idx < viewportTargets.length; idx += 1) {
@@ -797,20 +1038,35 @@ async function runCli(argv) {
         await applyViewport(page, cdp, vp, state);
         await page.waitForTimeout(150);
       }
-      const measured = await measureViewportState(page, opts.expect, opts.inspect);
+      const measured = await measureViewportState(page, opts.expect, opts.inspect, {
+        assertActionable: opts.assertActionable,
+      });
       if (measured.failedExpectations.length > 0) anyFailedExpect = true;
+      if (measured.failedActionability.length > 0) anyActionabilityFail = true;
       if (opts.assertNoOverflow && measured.layout.overflowX) anyOverflowFail = true;
 
       let shotPath = null;
+      let annotatedCount = null;
       if (opts.screenshot) {
         const shot = buildScreenshotPath(ensureEvidenceDir(), opts.screenshot, vp, multiViewport, opts.format);
         shotPath = shot.filePath;
-        await captureScreenshot(page, cdp, shotPath, {
-          fullPage: opts.fullPage,
-          type: shot.type,
-          quality: opts.quality,
-          clip: opts.clip,
-        });
+        const doShot = () =>
+          captureScreenshot(page, cdp, shotPath, {
+            fullPage: opts.fullPage,
+            type: shot.type,
+            quality: opts.quality,
+            clip: opts.clip,
+          });
+        if (opts.annotate) {
+          const canReuseSnap = finalSnap && !multiViewport && idx === 0 && !opts.check && !opts.eval;
+          const refsForShot = canReuseSnap
+            ? finalSnap.refs
+            : (await captureA11ySnapshot(page, cdp, baseSnapshotOpts)).refs;
+          const ann = await withAnnotatedOverlay(page, cdp, refsForShot, doShot);
+          annotatedCount = ann.annotatedCount;
+        } else {
+          await doShot();
+        }
         screenshots.push(shotPath);
       }
 
@@ -818,8 +1074,11 @@ async function runCli(argv) {
         ...(vp ? { viewport: vp } : {}),
         ...measured.layout,
         ...(measured.failedExpectations.length > 0 ? { failedExpectations: measured.failedExpectations } : {}),
+        ...(measured.failedActionability.length > 0 ? { failedActionability: measured.failedActionability } : {}),
+        ...(measured.expectDiagnostics.length > 0 ? { expectDiagnostics: measured.expectDiagnostics } : {}),
         ...(measured.inspected.length > 0 ? { inspected: measured.inspected } : {}),
         ...(shotPath ? { screenshot: shotPath } : {}),
+        ...(annotatedCount !== null ? { annotatedCount } : {}),
       });
     }
 
@@ -831,7 +1090,8 @@ async function runCli(argv) {
     if (httpErrors.length) errors.http = httpErrors;
 
     const hasRuntimeErrors = Object.keys(errors).length > 0;
-    const passed = checkOk && !hasRuntimeErrors && !anyFailedExpect && !anyOverflowFail;
+    const passed =
+      checkOk && !hasRuntimeErrors && !anyFailedExpect && !anyActionabilityFail && !anyOverflowFail;
 
     const output = {
       status: passed ? 'PASS' : 'FAIL',
@@ -851,9 +1111,30 @@ async function runCli(argv) {
             ...(viewportReports[0].failedExpectations
               ? { failedExpectations: viewportReports[0].failedExpectations }
               : {}),
+            ...(viewportReports[0].failedActionability
+              ? { failedActionability: viewportReports[0].failedActionability }
+              : {}),
+            ...(viewportReports[0].expectDiagnostics
+              ? { expectDiagnostics: viewportReports[0].expectDiagnostics }
+              : {}),
             ...(viewportReports[0].inspected ? { inspected: viewportReports[0].inspected } : {}),
             ...(screenshots[0] ? { screenshot: screenshots[0] } : {}),
+            ...(viewportReports[0].annotatedCount !== undefined
+              ? { annotatedCount: viewportReports[0].annotatedCount }
+              : {}),
           }),
+      ...(opts.snapshot && finalSnap
+        ? {
+            snapshot: {
+              text: finalSnap.text,
+              refCount: finalSnap.refCount,
+              modalScoped: finalSnap.modalScoped,
+              truncated: finalSnap.truncated,
+              stateFile: refHelpers.statePath,
+            },
+          }
+        : {}),
+      ...(opts.diffSnapshot && diffReport ? { diff: diffReport } : {}),
       ...(checkResult !== null ? { check: checkResult } : {}),
       ...(hasRuntimeErrors ? { errors } : {}),
     };
