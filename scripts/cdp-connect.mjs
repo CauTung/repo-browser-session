@@ -36,10 +36,33 @@ import {
 import { runBatch } from './lib/batch.mjs';
 import { runDoctor } from './lib/doctor.mjs';
 import {
+  clearSiteData,
   evalInCdp,
   getCdpPageUrl,
   isCdpLike,
+  waitForPaint,
 } from './lib/cdp-core.mjs';
+import {
+  canUseRawCdp,
+  connectRawCdp,
+  loadTabRegistry,
+  resolveTabRegistryPath,
+  saveTabRegistry,
+} from './lib/cdp-client.mjs';
+import {
+  executeSteps,
+  parseStepsInput,
+} from './lib/steps.mjs';
+import {
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  PAYMENT_HOSTS,
+  scrubSecrets,
+  scrubUrl,
+  SENSITIVE_QUERY_KEYS,
+  sha256File,
+  VAULT_HOSTS,
+} from './lib/security.mjs';
 import {
   ACTIONABILITY_PROBE_SOURCE,
   ActionabilityError,
@@ -97,6 +120,23 @@ export {
   isCdpLike,
   evalInCdp,
   getCdpPageUrl,
+  waitForPaint,
+  clearSiteData,
+  canUseRawCdp,
+  resolveTabRegistryPath,
+  loadTabRegistry,
+  saveTabRegistry,
+  connectRawCdp,
+  parseStepsInput,
+  executeSteps,
+  SENSITIVE_QUERY_KEYS,
+  PAYMENT_HOSTS,
+  VAULT_HOSTS,
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  scrubUrl,
+  scrubSecrets,
+  sha256File,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
   classifyActionability,
@@ -148,6 +188,8 @@ export async function connectFocusSafe(
     defaultTimeout = Number(process.env.BROWSER_DEFAULT_TIMEOUT) || 0,
     cwd = process.cwd(),
     skipOwnershipCheck = process.env.BROWSER_SKIP_OWNERSHIP_CHECK === '1',
+    tab = '',
+    newTab = false,
   } = {}
 ) {
   const resolvedCdpUrl = resolveCdpUrl(cdpUrl, cwd);
@@ -176,7 +218,13 @@ export async function connectFocusSafe(
     if (!ctx) {
       throw new Error(`No browser context found on CDP endpoint ${resolvedCdpUrl}`);
     }
-    const page = await selectPrimaryPage(browser, ctx, { allowFocus });
+    const page = await selectPrimaryPage(browser, ctx, {
+      allowFocus,
+      tab,
+      newTab,
+      cdpUrl: resolvedCdpUrl,
+      cwd,
+    });
     cdp = await ctx.newCDPSession(page);
 
     if (!allowFocus) {
@@ -201,7 +249,7 @@ export async function connectFocusSafe(
       await browser.close().catch(() => {});
     };
 
-    const refHelpers = createRefHelpers({ page, cdp, cdpUrl: resolvedCdpUrl, cwd });
+    const refHelpers = createRefHelpers({ page, cdp, cdpUrl: resolvedCdpUrl, cwd, tabKey: tab });
 
     const captureSnapshot = async (snapOpts = {}) => {
       const snap = await captureA11ySnapshot(page, cdp, snapOpts);
@@ -273,6 +321,18 @@ export async function connectFocusSafe(
         }),
       captureSnapshot,
       diffSnapshot,
+      clearSiteData: (origin, o) => clearSiteData(cdp, origin, o),
+      executeSteps: (steps, stepOpts = {}) =>
+        executeSteps(steps, {
+          cdp,
+          refHelpers,
+          setViewport: (spec) => applyViewport(page, cdp, spec, state),
+          navigate: (url, navOpts = {}) =>
+            page.goto(url, { waitUntil: navOpts.waitUntil || 'domcontentloaded', timeout: navOpts.timeout || 15000 }),
+          checkAuthGate: () => assertNoAuthChallenge(page, { throwOnBlock: true }),
+          takeSnapshot: captureSnapshot,
+          ...stepOpts,
+        }),
       resolveRef: refHelpers.resolveRef,
       clickRef: refHelpers.clickRef,
       fillRef: refHelpers.fillRef,

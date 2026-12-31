@@ -298,6 +298,7 @@ base_flags() {
     --disable-backgrounding-occluded-windows --disable-renderer-backgrounding
     --disable-background-timer-throttling
     --disable-gpu)
+  [ "${BROWSER_MUTE:-1}" != "0" ] && FLAGS+=(--mute-audio)
   if [ "$IS_HEADLESS" = 1 ]; then
     FLAGS+=(--headless=new)
   else

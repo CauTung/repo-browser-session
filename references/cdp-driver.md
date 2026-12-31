@@ -61,13 +61,26 @@ node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --url https://store.example.com/products/demo --expect 'button[name=add]' --assert-actionable
 
-# Multi-task routing + machine receipt file for process-task evidence/.probes/
+# Multi-step declarative batch over pure-CDP fast path (no Playwright cold-start)
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
+  --url http://127.0.0.1:9292/products/demo \
+  --steps '[{"fill":["#email","qa.test@example.com"]},{"click":"button[type=submit]"},{"waitFor":".saved"}]' \
+  --diff-snapshot --viewports desktop,mobile --screenshot r1_steps.jpg --format jpeg
+
+# Parallel isolated background tabs (separate targetId & snapshot.<port>.<tab>.json state)
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" --tab desktop --url http://127.0.0.1:9292/ --snapshot
+node "$SKILL_DIR/scripts/run-cdp-check.mjs" --tab cart --clear-site-data http://127.0.0.1:9292 --url http://127.0.0.1:9292/cart --snapshot
+
+# Multi-task routing + machine receipt file with hostFacts (engine, durationMs, visitedOrigins, screenshotSha256)
 node "$SKILL_DIR/scripts/run-cdp-check.mjs" \
   --url https://store.example.com/products/demo --task-dir PROJ-123 \
   --receipt-out tasks/PROJ-123/evidence/.probes/rbs_check.json --snapshot --screenshot r1_check.png
 ```
 
-For zero-Playwright raw WebSocket CDP clients (including `process-task`'s `_cdp_helper.js`), import directly from `scripts/core.mjs` (`package.json` export `repo-browser-session/core`): `captureA11ySnapshot(cdp, opts)`, `createRefHelpers({ cdp, cdpUrl, cwd })`, `withAnnotatedOverlay(cdp, refs, fn, opts)`, `captureGateSnapshot(cdp)`, `checkSelectorActionability(cdp, selector, opts)`.
+For zero-Playwright raw WebSocket CDP clients (including `process-task`'s `_cdp_helper.js`), import directly from `scripts/core.mjs` (`package.json` export `repo-browser-session/core`): `connectRawCdp`, `executeSteps`, `waitForPaint`, `clearSiteData`, `scrubUrl`, `scrubSecrets`, `captureA11ySnapshot(cdp, opts)`, `createRefHelpers({ cdp, cdpUrl, cwd, tabKey })`, `withAnnotatedOverlay(cdp, refs, fn, opts)`, `captureGateSnapshot(cdp)`, `checkSelectorActionability(cdp, selector, opts)`.
+
+- **Fast exploratory subagent pattern:** For multi-step UI exploration, delegate to a lightweight `flash` subagent running `run-cdp-check.mjs --steps ...` so verbose snapshots and screenshots stay in an isolated context and only the compact JSON summary returns to the main conversation.
+- **Audio & safety defaults:** `chrome.sh` launches with `--mute-audio` (`BROWSER_MUTE=0` to unmute). Errors/URLs scrub Bearer/Basic/JWT/sensitive query tokens automatically, and payment/vault/IdP origins exit `2` (`NEEDS_MANUAL_ACTION`) unless `--allow-payment-page` / `--allow-login-page` is passed.
 
 ## 2. Standalone Node scripts (`connectFocusSafe` via `cdp-connect.mjs`)
 

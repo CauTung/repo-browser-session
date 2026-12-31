@@ -1,5 +1,22 @@
 # Changelog — `repo-browser-session`
 
+## `v1.3.0` — `2026-12-31`
+
+- **Pure-CDP Fast Path & Declarative Batch Steps ([scripts/lib/cdp-client.mjs](scripts/lib/cdp-client.mjs), [scripts/lib/steps.mjs](scripts/lib/steps.mjs), [scripts/run-cdp-check.mjs](scripts/run-cdp-check.mjs)):**
+  - Added zero-Playwright native WebSocket CDP client (`connectRawCdp`, `canUseRawCdp`) and made `run-cdp-check.mjs` default to `--engine auto` (pure-CDP on Node 22+ unless `--check`/`--eval` requires Playwright), eliminating `playwright-core` cold-start overhead.
+  - Added `--steps <json>` / `--steps-file <path|->` declarative batch execution (`goto`, `click`, `fill`, `press`, `select`, `waitFor`, `waitMs`, `viewport`, `snapshot`, `expect`, `clearSiteData`, `checkGate`) running purely over CDP with immediate `NeedsManualActionError` (exit `2`) propagation.
+- **Snapshot Parallelization & Frame-Settling Speedups ([scripts/lib/snapshot.mjs](scripts/lib/snapshot.mjs), [scripts/lib/cdp-core.mjs](scripts/lib/cdp-core.mjs)):**
+  - Parallelized `captureA11ySnapshot` (modal/scope lookup, password node collection, and `Accessibility.getFullAXTree`) via `Promise.all()`, short-circuited `collectPasswordBackendNodeIds` when no password inputs exist, and resolved password nodes concurrently.
+  - Replaced fixed `350ms`/`150ms` sleeps after navigation and viewport resizes with bounded `waitForPaint()` (`requestAnimationFrame` race).
+- **Parallel Isolated Tabs, Audio Muting & Per-Origin Reset ([scripts/lib/cdp-client.mjs](scripts/lib/cdp-client.mjs), [scripts/lib/focus.mjs](scripts/lib/focus.mjs), [templates/chrome.sh](templates/chrome.sh)):**
+  - Added `--tab <name|targetId>` and `--new-tab` background tab management backed by `.browser/logs/tabs.<port>.json` and isolated per-tab snapshot state (`snapshot.<port>.<tab>.json`).
+  - Added `--clear-site-data <origin>` (`Storage.clearDataForOrigin`) to reset one storefront origin without clearing Admin logins or `cf_clearance`.
+  - Added `--mute-audio` to `chrome.sh` default launch flags (`BROWSER_MUTE=0` to opt out).
+- **Security Scrubbing, Sensitive-Origin Gates & Host-Verified Receipts ([scripts/lib/security.mjs](scripts/lib/security.mjs), [scripts/lib/gates.mjs](scripts/lib/gates.mjs), [scripts/run-cdp-check.mjs](scripts/run-cdp-check.mjs)):**
+  - Added `scrubUrl()`, `scrubSecrets()`, and `sha256File()` to redact Bearer/Basic tokens, JWTs, URL userinfo, sensitive headers, and sensitive query parameters from errors, URLs, and receipts.
+  - Extended `detectBlockingGateSnapshot()` to block payment processors (`--allow-payment-page`), password vaults, and identity providers (`--allow-login-page`) with exit code `2` (`NEEDS_MANUAL_ACTION`).
+  - Enriched runner JSON output and `--receipt-out` with `engine`, `durationMs`, `visitedOrigins`, `screenshotSha256`, and `hostFacts` (`blockedOrigins`, `capturedAt`).
+
 ## `v1.2.0` — `2026-12-26`
 
 - **Ownership, Portability & Safety Hardening ([templates/chrome.sh](templates/chrome.sh), [scripts/scaffold-browser-session.sh](scripts/scaffold-browser-session.sh), [scripts/sync-all-chrome-sh.sh](scripts/sync-all-chrome-sh.sh), [scripts/lib/env.mjs](scripts/lib/env.mjs)):**

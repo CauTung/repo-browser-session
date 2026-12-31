@@ -33,6 +33,23 @@ import {
   isCdpLike,
   evalInCdp,
   getCdpPageUrl,
+  waitForPaint,
+  clearSiteData,
+  canUseRawCdp,
+  resolveTabRegistryPath,
+  loadTabRegistry,
+  saveTabRegistry,
+  connectRawCdp,
+  parseStepsInput,
+  executeSteps,
+  SENSITIVE_QUERY_KEYS,
+  PAYMENT_HOSTS,
+  VAULT_HOSTS,
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  scrubUrl,
+  scrubSecrets,
+  sha256File,
   captureGateSnapshotCdp,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
@@ -75,6 +92,23 @@ export {
   isCdpLike,
   evalInCdp,
   getCdpPageUrl,
+  waitForPaint,
+  clearSiteData,
+  canUseRawCdp,
+  resolveTabRegistryPath,
+  loadTabRegistry,
+  saveTabRegistry,
+  connectRawCdp,
+  parseStepsInput,
+  executeSteps,
+  SENSITIVE_QUERY_KEYS,
+  PAYMENT_HOSTS,
+  VAULT_HOSTS,
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  scrubUrl,
+  scrubSecrets,
+  sha256File,
   ActionabilityError,
   ACTIONABILITY_PROBE_SOURCE,
   classifyActionability,
@@ -266,6 +300,12 @@ function printHelp() {
 Options:
   --cdp <url>             CDP endpoint URL (env: CDP_URL, .browser/config.env, default: http://127.0.0.1:9333)
   --url <url>             Target URL to navigate to (env: APP_URL)
+  --steps <json>          Declarative JSON array of steps (goto, click, fill, press, select, waitFor, waitMs, viewport, snapshot, expect, clearSiteData, checkGate)
+  --steps-file <path|->   Read declarative --steps JSON array from file or stdin ('-')
+  --tab <name|targetId>   Reuse or create a dedicated background tab (with per-tab snapshot state)
+  --new-tab               Force creating a fresh background tab (optionally named via --tab)
+  --engine <mode>         auto (default: pure-CDP fast path when possible) | cdp | playwright
+  --clear-site-data <url> Clear cookies/storage for a single origin before navigation (repeatable)
   --check <path.mjs|->    Custom ESM check module (or '-' for stdin) exporting default or run({ page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args })
   --eval <code>           Inline async JS body receiving { page, ctx, cdp, setViewport, evidenceDir, assertNoAuthChallenge, captureSnapshot, ref, clickRef, fillRef, checkActionability, args }
   --viewport <spec>       Single viewport: desktop | mobile | WxH (e.g. 1440x900)
@@ -294,7 +334,8 @@ Options:
   --clip <selector>       Capture screenshot of first matching element instead of page
   --live                  Assert Live/Production environment (env: TEST_LIVE=1)
   --allow-focus           Allow window focus/resize calls (env: BROWSER_FOCUS=1)
-  --allow-login-page      Do not fail on login pages (still blocks on CAPTCHA/challenges)
+  --allow-login-page      Do not fail on login/IdP pages (still blocks on CAPTCHA/challenges/vaults)
+  --allow-payment-page    Do not fail on payment processor origins (still blocks on vaults/CAPTCHA)
   --skip-ownership-check  Skip .browser/bin/chrome.sh port ownership verification (env: BROWSER_SKIP_OWNERSHIP_CHECK=1)
   --wait <event>          domcontentloaded (default) | load | networkidle
   --timeout <ms>          Navigation & assertion timeout in ms (default: 15000)
@@ -313,6 +354,12 @@ export function parseCliArgs(argv) {
   const opts = {
     cdp: '',
     url: process.env.APP_URL || '',
+    steps: '',
+    stepsFile: '',
+    tab: '',
+    newTab: false,
+    engine: 'auto',
+    clearSiteData: [],
     check: '',
     eval: '',
     screenshot: '',
@@ -341,6 +388,7 @@ export function parseCliArgs(argv) {
     live: process.env.TEST_LIVE === '1',
     allowFocus: process.env.BROWSER_FOCUS === '1',
     allowLoginPage: false,
+    allowPaymentPage: false,
     skipOwnershipCheck: process.env.BROWSER_SKIP_OWNERSHIP_CHECK === '1',
     wait: 'domcontentloaded',
     timeout: 15000,
@@ -358,6 +406,23 @@ export function parseCliArgs(argv) {
       opts.cdp = argv[++i] ?? '';
     } else if (a === '--url') {
       opts.url = argv[++i] ?? '';
+    } else if (a === '--steps') {
+      opts.steps = argv[++i] ?? '';
+    } else if (a === '--steps-file') {
+      opts.stepsFile = argv[++i] ?? '';
+    } else if (a === '--tab') {
+      opts.tab = argv[++i] ?? '';
+    } else if (a === '--new-tab') {
+      opts.newTab = true;
+    } else if (a === '--engine') {
+      const rawEngine = (argv[++i] ?? '').toLowerCase();
+      if (!['auto', 'cdp', 'playwright'].includes(rawEngine)) {
+        throw new Error(`Invalid --engine "${rawEngine}". Expected auto, cdp, or playwright.`);
+      }
+      opts.engine = rawEngine;
+    } else if (a === '--clear-site-data') {
+      const origin = argv[++i] ?? '';
+      if (origin) opts.clearSiteData.push(origin);
     } else if (a === '--check') {
       opts.check = argv[++i] ?? '';
     } else if (a === '--eval') {
@@ -433,6 +498,8 @@ export function parseCliArgs(argv) {
       opts.allowFocus = true;
     } else if (a === '--allow-login-page') {
       opts.allowLoginPage = true;
+    } else if (a === '--allow-payment-page') {
+      opts.allowPaymentPage = true;
     } else if (a === '--skip-ownership-check') {
       opts.skipOwnershipCheck = true;
     } else if (a === '--wait') {
@@ -522,8 +589,32 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function detectPlatformSummary(page) {
-  return page.evaluate(() => {
+function buildPlatformSummaryExpr() {
+  return `(() => {
+    if (window.Shopify) {
+      return {
+        type: 'shopify',
+        theme: window.Shopify.theme
+          ? {
+              id: window.Shopify.theme.id,
+              role: window.Shopify.theme.role,
+              name: window.Shopify.theme.name,
+            }
+          : null,
+      };
+    }
+    if (window.BCData || document.querySelector('meta[name*="bigcommerce"], link[href*="bigcommerce.com"]')) {
+      return { type: 'bigcommerce', hasBCData: Boolean(window.BCData) };
+    }
+    return null;
+  })()`;
+}
+
+async function detectPlatformSummary(pageOrCdp) {
+  if (isCdpLike(pageOrCdp)) {
+    return evalInCdp(pageOrCdp, buildPlatformSummaryExpr());
+  }
+  return pageOrCdp.evaluate(() => {
     if (window.Shopify) {
       return {
         type: 'shopify',
@@ -543,87 +634,164 @@ async function detectPlatformSummary(page) {
   });
 }
 
+function buildMeasureViewportExpr(expectSelectors, inspectSelectors, probeSrc) {
+  return `(() => {
+    const expectSelectors = ${JSON.stringify(expectSelectors)};
+    const inspectSelectors = ${JSON.stringify(inspectSelectors)};
+    const probeFn = (${probeSrc});
+    const docEl = document.documentElement;
+    const innerWidth = window.innerWidth;
+    const scrollWidth = docEl ? docEl.scrollWidth : innerWidth;
+    const brokenImages = Array.from(document.querySelectorAll('img[src]')).filter(
+      (img) => {
+        const st = window.getComputedStyle(img);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        return img.complete && img.naturalWidth === 0;
+      }
+    ).length;
+
+    const isVisible = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+
+    const pickProbe = (matches) => {
+      if (matches.length === 0) return { exists: false };
+      const probes = matches.map((el) => probeFn(el));
+      const vis = probes.find((p) => p.exists && p.connected && !p.hidden && !p.zeroSize);
+      return vis || probes[0];
+    };
+
+    const failedExpectations = [];
+    const expectProbes = [];
+    for (const sel of expectSelectors) {
+      const matches = Array.from(document.querySelectorAll(sel));
+      const visible = matches.some(isVisible);
+      const probe = pickProbe(matches);
+      if (matches.length === 0 || !visible) {
+        failedExpectations.push(sel);
+      }
+      expectProbes.push({ selector: sel, visible, probe });
+    }
+
+    const inspected = inspectSelectors.map((sel) => {
+      const matches = Array.from(document.querySelectorAll(sel));
+      const first = matches.find(isVisible) || matches[0] || null;
+      const probe = pickProbe(matches);
+      const r = first ? first.getBoundingClientRect() : null;
+      return {
+        selector: sel,
+        count: matches.length,
+        visible: matches.some(isVisible),
+        text: first ? (first.innerText || first.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 120) : '',
+        rect: r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } : null,
+        probe,
+      };
+    });
+
+    return {
+      layout: {
+        innerWidth,
+        scrollWidth,
+        overflowX: scrollWidth > innerWidth + 1,
+        brokenImages,
+      },
+      failedExpectations,
+      expectProbes,
+      inspected,
+    };
+  })()`;
+}
+
 async function measureViewportState(
-  page,
+  pageOrCdp,
   expectList,
   inspectList,
   { assertActionable = false } = {}
 ) {
-  const raw = await page.evaluate(
-    ({ expectSelectors, inspectSelectors, probeSrc }) => {
-      // eslint-disable-next-line no-new-func
-      const probeFn = new Function(`return (${probeSrc});`)();
-      const docEl = document.documentElement;
-      const innerWidth = window.innerWidth;
-      const scrollWidth = docEl ? docEl.scrollWidth : innerWidth;
-      const brokenImages = Array.from(document.querySelectorAll('img[src]')).filter(
-        (img) => {
-          const st = window.getComputedStyle(img);
-          if (st.display === 'none' || st.visibility === 'hidden') return false;
-          return img.complete && img.naturalWidth === 0;
-        }
-      ).length;
+  const raw = isCdpLike(pageOrCdp)
+    ? await evalInCdp(
+        pageOrCdp,
+        buildMeasureViewportExpr(expectList, inspectList, ACTIONABILITY_PROBE_SOURCE)
+      )
+    : await pageOrCdp.evaluate(
+        ({ expectSelectors, inspectSelectors, probeSrc }) => {
+          // eslint-disable-next-line no-new-func
+          const probeFn = new Function(`return (${probeSrc});`)();
+          const docEl = document.documentElement;
+          const innerWidth = window.innerWidth;
+          const scrollWidth = docEl ? docEl.scrollWidth : innerWidth;
+          const brokenImages = Array.from(document.querySelectorAll('img[src]')).filter(
+            (img) => {
+              const st = window.getComputedStyle(img);
+              if (st.display === 'none' || st.visibility === 'hidden') return false;
+              return img.complete && img.naturalWidth === 0;
+            }
+          ).length;
 
-      const isVisible = (el) => {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        if (st.display === 'none' || st.visibility === 'hidden') return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
+          const isVisible = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
 
-      const pickProbe = (matches) => {
-        if (matches.length === 0) return { exists: false };
-        const probes = matches.map((el) => probeFn(el));
-        const vis = probes.find((p) => p.exists && p.connected && !p.hidden && !p.zeroSize);
-        return vis || probes[0];
-      };
+          const pickProbe = (matches) => {
+            if (matches.length === 0) return { exists: false };
+            const probes = matches.map((el) => probeFn(el));
+            const vis = probes.find((p) => p.exists && p.connected && !p.hidden && !p.zeroSize);
+            return vis || probes[0];
+          };
 
-      const failedExpectations = [];
-      const expectProbes = [];
-      for (const sel of expectSelectors) {
-        const matches = Array.from(document.querySelectorAll(sel));
-        const visible = matches.some(isVisible);
-        const probe = pickProbe(matches);
-        if (matches.length === 0 || !visible) {
-          failedExpectations.push(sel);
-        }
-        expectProbes.push({ selector: sel, visible, probe });
-      }
+          const failedExpectations = [];
+          const expectProbes = [];
+          for (const sel of expectSelectors) {
+            const matches = Array.from(document.querySelectorAll(sel));
+            const visible = matches.some(isVisible);
+            const probe = pickProbe(matches);
+            if (matches.length === 0 || !visible) {
+              failedExpectations.push(sel);
+            }
+            expectProbes.push({ selector: sel, visible, probe });
+          }
 
-      const inspected = inspectSelectors.map((sel) => {
-        const matches = Array.from(document.querySelectorAll(sel));
-        const first = matches.find(isVisible) || matches[0] || null;
-        const probe = pickProbe(matches);
-        const r = first ? first.getBoundingClientRect() : null;
-        return {
-          selector: sel,
-          count: matches.length,
-          visible: matches.some(isVisible),
-          text: first ? (first.innerText || first.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '',
-          rect: r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } : null,
-          probe,
-        };
-      });
+          const inspected = inspectSelectors.map((sel) => {
+            const matches = Array.from(document.querySelectorAll(sel));
+            const first = matches.find(isVisible) || matches[0] || null;
+            const probe = pickProbe(matches);
+            const r = first ? first.getBoundingClientRect() : null;
+            return {
+              selector: sel,
+              count: matches.length,
+              visible: matches.some(isVisible),
+              text: first ? (first.innerText || first.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120) : '',
+              rect: r ? { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) } : null,
+              probe,
+            };
+          });
 
-      return {
-        layout: {
-          innerWidth,
-          scrollWidth,
-          overflowX: scrollWidth > innerWidth + 1,
-          brokenImages,
+          return {
+            layout: {
+              innerWidth,
+              scrollWidth,
+              overflowX: scrollWidth > innerWidth + 1,
+              brokenImages,
+            },
+            failedExpectations,
+            expectProbes,
+            inspected,
+          };
         },
-        failedExpectations,
-        expectProbes,
-        inspected,
-      };
-    },
-    {
-      expectSelectors: expectList,
-      inspectSelectors: inspectList,
-      probeSrc: ACTIONABILITY_PROBE_SOURCE,
-    }
-  );
+        {
+          expectSelectors: expectList,
+          inspectSelectors: inspectList,
+          probeSrc: ACTIONABILITY_PROBE_SOURCE,
+        }
+      );
 
   const expectDiagnostics = [];
   const failedActionability = [];
@@ -721,6 +889,39 @@ function addOrigin(originSet, urlStr) {
 
 let activeReceiptOut = '';
 
+const LIVE_PROBE_EXPR = `(() => ({
+  shopifyTheme: window.Shopify?.theme
+    ? {
+        id: window.Shopify.theme.id,
+        role: window.Shopify.theme.role,
+        name: window.Shopify.theme.name,
+      }
+    : null,
+  hasPreviewBar: Boolean(document.querySelector('#PBarNextFrameWrapper')),
+}))()`;
+
+function recordVisitedOrigin(originSet, urlStr) {
+  addOrigin(originSet, urlStr);
+}
+
+function buildBlockedUrlPatterns() {
+  const patterns = [];
+  for (const host of THIRD_PARTY_BLOCK_HOSTS) {
+    patterns.push(`*://${host}/*`, `*://*.${host}/*`);
+  }
+  return patterns;
+}
+
+function formatConsoleArgValue(arg) {
+  if (!arg) return '';
+  if (typeof arg.value === 'string' || typeof arg.value === 'number' || typeof arg.value === 'boolean') {
+    return String(arg.value);
+  }
+  if (arg.description) return String(arg.description);
+  if (arg.type === 'undefined') return 'undefined';
+  return arg.type || '';
+}
+
 function writeReceipt(obj, receiptOut) {
   if (!receiptOut) return;
   const target = path.resolve(receiptOut);
@@ -735,6 +936,7 @@ function emitResult(obj, exitCode, receiptOut = activeReceiptOut) {
 }
 
 async function runCli(argv) {
+  const startedAt = Date.now();
   const opts = parseCliArgs(argv);
   activeReceiptOut = opts.receiptOut || '';
   if (opts.help) {
@@ -745,6 +947,27 @@ async function runCli(argv) {
   if (opts.doctor || opts.bootstrap) {
     await runDoctor({ bootstrap: opts.bootstrap });
     return;
+  }
+
+  let parsedSteps = null;
+  if (opts.steps && opts.stepsFile) {
+    throw new Error('Specify only one of --steps or --steps-file.');
+  }
+  if (opts.steps) {
+    parsedSteps = parseStepsInput(opts.steps);
+  } else if (opts.stepsFile) {
+    const raw =
+      opts.stepsFile === '-'
+        ? await readStdinText()
+        : fs.readFileSync(path.resolve(opts.stepsFile), 'utf8');
+    parsedSteps = parseStepsInput(raw);
+  }
+
+  if (opts.engine === 'cdp' && (opts.check || opts.eval)) {
+    throw new Error('--engine cdp cannot run --check or --eval (Playwright page context required). Use --engine playwright or --engine auto.');
+  }
+  if (opts.engine === 'cdp' && !canUseRawCdp()) {
+    throw new Error('--engine cdp requires native globalThis.WebSocket (Node >= 22). Use --engine playwright or upgrade Node.');
   }
 
   opts.cdp = resolveCdpUrl(opts.cdp);
@@ -761,86 +984,262 @@ async function runCli(argv) {
       );
     }
   }
-  const waitUntil = opts.wait;
 
-  const { chromium } = await loadPlaywrightCore();
-  const browser = await connectOverCdpSafe(chromium, opts.cdp);
+  const useRawCdp =
+    opts.engine === 'cdp' ||
+    (opts.engine === 'auto' && canUseRawCdp() && !opts.check && !opts.eval);
+  const engineName = useRawCdp ? 'cdp' : 'playwright';
+  const waitUntil = opts.wait;
 
   const consoleErrors = [];
   const pageErrors = [];
   const requestFailures = [];
   const httpErrors = [];
   const allowedOrigins = new Set();
+  const visitedOrigins = new Set();
+  const blockedOrigins = new Set();
+  const screenshotSha256 = {};
   const state = { usedDeviceEmulation: false, blocked3pCount: 0 };
+
   let page = null;
   let cdp = null;
+  let ctx = null;
+  let browser = null;
+  let rawConn = null;
   let cleanupFocusGuards = null;
+  let targetId = '';
+  const reqUrlMap = new Map();
 
   try {
-    const ctx = browser.contexts()[0];
-    if (!ctx) {
-      throw new Error(`No browser context found on CDP endpoint ${opts.cdp}`);
-    }
-    page = await selectPrimaryPage(browser, ctx, { allowFocus: opts.allowFocus });
-    cdp = await ctx.newCDPSession(page);
-    if (!opts.allowFocus) {
-      cleanupFocusGuards = await applyNoFocusGuards({ browser, ctx, page, cdp, state });
-    }
-    page.setDefaultTimeout(opts.timeout);
-
-    addOrigin(allowedOrigins, opts.url);
-    addOrigin(allowedOrigins, page.url());
-
-    page.on('framenavigated', (frame) => {
-      if (frame === page.mainFrame()) {
-        addOrigin(allowedOrigins, frame.url());
-      }
-    });
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') {
-        pushCapped(consoleErrors, truncate(msg.text()));
-      }
-    });
-    page.on('pageerror', (err) => {
-      pushCapped(pageErrors, truncate(err?.message || String(err)));
-    });
-    page.on('requestfailed', (req) => {
-      const errText = req.failure()?.errorText || 'failed';
-      if (
-        isCriticalRequestFailure(req.url(), errText, allowedOrigins, {
-          block3p: opts.block3p,
-          strict3p: opts.strict3p,
-        })
-      ) {
-        pushCapped(requestFailures, truncate(`${req.method()} ${req.url()} (${errText})`));
-      }
-    });
-    page.on('response', (res) => {
-      if (isCriticalHttpFailure(res.url(), res.status(), allowedOrigins)) {
-        pushCapped(httpErrors, truncate(`${res.status()} ${res.request().method()} ${res.url()}`));
-      }
-    });
-
-    if (opts.block3p) {
-      await page.route('**/*', (route) => {
-        if (shouldBlockThirdParty(route.request().url())) {
-          state.blocked3pCount += 1;
-          return route.abort('blockedbyclient');
-        }
-        return route.continue();
+    if (useRawCdp) {
+      rawConn = await connectRawCdp(opts.cdp, {
+        timeout: opts.timeout,
+        tab: opts.tab,
+        newTab: opts.newTab,
+        allowFocus: opts.allowFocus,
       });
+      cdp = rawConn;
+      targetId = rawConn.targetId;
+
+      if (!opts.allowFocus) {
+        cleanupFocusGuards = await rawConn.applyFocusGuards();
+      }
+      await Promise.all([
+        rawConn.send('Page.enable').catch(() => {}),
+        rawConn.send('Runtime.enable').catch(() => {}),
+        rawConn.send('Network.enable').catch(() => {}),
+      ]);
+
+      const initialUrl = await getCdpPageUrl(rawConn);
+      addOrigin(allowedOrigins, opts.url);
+      addOrigin(allowedOrigins, initialUrl);
+      recordVisitedOrigin(visitedOrigins, initialUrl);
+
+      rawConn.on('Page.frameNavigated', (params) => {
+        if (!params?.frame?.parentId && params?.frame?.url) {
+          addOrigin(allowedOrigins, params.frame.url);
+          recordVisitedOrigin(visitedOrigins, params.frame.url);
+        }
+      });
+      rawConn.on('Runtime.consoleAPICalled', (params) => {
+        if (params?.type === 'error') {
+          const text = (params.args || []).map(formatConsoleArgValue).filter(Boolean).join(' ');
+          if (text) pushCapped(consoleErrors, truncate(scrubSecrets(text)));
+        }
+      });
+      rawConn.on('Runtime.exceptionThrown', (params) => {
+        const desc =
+          params?.exceptionDetails?.exception?.description ||
+          params?.exceptionDetails?.text ||
+          'Uncaught exception';
+        pushCapped(pageErrors, truncate(scrubSecrets(desc)));
+      });
+      rawConn.on('Network.requestWillBeSent', (params) => {
+        if (params?.requestId && params?.request?.url) {
+          if (reqUrlMap.size > 500) reqUrlMap.clear();
+          reqUrlMap.set(params.requestId, {
+            url: params.request.url,
+            method: params.request.method || 'GET',
+          });
+        }
+      });
+      rawConn.on('Network.loadingFailed', (params) => {
+        const info = reqUrlMap.get(params?.requestId) || {};
+        reqUrlMap.delete(params?.requestId);
+        const urlStr = info.url || '';
+        const method = info.method || 'GET';
+        if (opts.block3p && params?.blockedReason === 'inspector' && shouldBlockThirdParty(urlStr)) {
+          state.blocked3pCount += 1;
+          return;
+        }
+        const errText = params?.errorText || 'failed';
+        if (
+          urlStr &&
+          isCriticalRequestFailure(urlStr, errText, allowedOrigins, {
+            block3p: opts.block3p,
+            strict3p: opts.strict3p,
+          })
+        ) {
+          pushCapped(requestFailures, truncate(scrubSecrets(`${method} ${urlStr} (${errText})`)));
+        }
+      });
+      rawConn.on('Network.responseReceived', (params) => {
+        const resUrl = params?.response?.url || '';
+        const status = params?.response?.status || 0;
+        const info = reqUrlMap.get(params?.requestId);
+        const method = info?.method || 'GET';
+        if (isCriticalHttpFailure(resUrl, status, allowedOrigins)) {
+          pushCapped(httpErrors, truncate(scrubSecrets(`${status} ${method} ${resUrl}`)));
+        }
+      });
+      rawConn.on('Network.loadingFinished', (params) => {
+        if (params?.requestId) reqUrlMap.delete(params.requestId);
+      });
+
+      if (opts.block3p) {
+        await rawConn
+          .send('Network.setBlockedURLs', { urls: buildBlockedUrlPatterns() })
+          .catch(() => {});
+      }
+    } else {
+      const { chromium } = await loadPlaywrightCore();
+      browser = await connectOverCdpSafe(chromium, opts.cdp);
+      ctx = browser.contexts()[0];
+      if (!ctx) {
+        throw new Error(`No browser context found on CDP endpoint ${opts.cdp}`);
+      }
+      page = await selectPrimaryPage(browser, ctx, {
+        allowFocus: opts.allowFocus,
+        tab: opts.tab,
+        newTab: opts.newTab,
+        cdpUrl: opts.cdp,
+      });
+      cdp = await ctx.newCDPSession(page);
+      const tInfo = await cdp.send('Target.getTargetInfo').catch(() => null);
+      targetId = tInfo?.targetInfo?.targetId || '';
+
+      if (!opts.allowFocus) {
+        cleanupFocusGuards = await applyNoFocusGuards({ browser, ctx, page, cdp, state });
+      }
+      page.setDefaultTimeout(opts.timeout);
+
+      addOrigin(allowedOrigins, opts.url);
+      addOrigin(allowedOrigins, page.url());
+      recordVisitedOrigin(visitedOrigins, page.url());
+
+      page.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame()) {
+          addOrigin(allowedOrigins, frame.url());
+          recordVisitedOrigin(visitedOrigins, frame.url());
+        }
+      });
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') {
+          pushCapped(consoleErrors, truncate(scrubSecrets(msg.text())));
+        }
+      });
+      page.on('pageerror', (err) => {
+        pushCapped(pageErrors, truncate(scrubSecrets(err?.message || String(err))));
+      });
+      page.on('requestfailed', (req) => {
+        const errText = req.failure()?.errorText || 'failed';
+        if (
+          isCriticalRequestFailure(req.url(), errText, allowedOrigins, {
+            block3p: opts.block3p,
+            strict3p: opts.strict3p,
+          })
+        ) {
+          pushCapped(
+            requestFailures,
+            truncate(scrubSecrets(`${req.method()} ${req.url()} (${errText})`))
+          );
+        }
+      });
+      page.on('response', (res) => {
+        if (isCriticalHttpFailure(res.url(), res.status(), allowedOrigins)) {
+          pushCapped(
+            httpErrors,
+            truncate(scrubSecrets(`${res.status()} ${res.request().method()} ${res.url()}`))
+          );
+        }
+      });
+
+      if (opts.block3p) {
+        await page.route('**/*', (route) => {
+          if (shouldBlockThirdParty(route.request().url())) {
+            state.blocked3pCount += 1;
+            return route.abort('blockedbyclient');
+          }
+          return route.continue();
+        });
+      }
+    }
+
+    const activeTarget = useRawCdp ? rawConn : page;
+    const activeState = useRawCdp ? rawConn.state : state;
+    const setViewport = (spec) => applyViewport(page, cdp, spec, activeState);
+    const navigateFn = async (url, navOpts = {}) => {
+      if (useRawCdp) {
+        await rawConn.navigate(url, {
+          waitUntil: navOpts.waitUntil || waitUntil,
+          timeout: navOpts.timeout || opts.timeout,
+        });
+        const cur = await getCdpPageUrl(rawConn);
+        addOrigin(allowedOrigins, cur);
+        recordVisitedOrigin(visitedOrigins, cur);
+      } else {
+        await page.goto(url, {
+          waitUntil: navOpts.waitUntil || waitUntil,
+          timeout: navOpts.timeout || opts.timeout,
+        });
+        const cur = page.url();
+        addOrigin(allowedOrigins, cur);
+        recordVisitedOrigin(visitedOrigins, cur);
+        if ((navOpts.waitUntil || waitUntil) === 'domcontentloaded') {
+          await waitForPaint(cdp, { frames: 2, maxWaitMs: 200 });
+        }
+      }
+    };
+
+    const getCurrentUrl = async () =>
+      useRawCdp ? getCdpPageUrl(rawConn) : page.url();
+
+    const getPageTitle = async () => {
+      try {
+        if (useRawCdp) {
+          const val = await evalInCdp(rawConn, 'document.title || ""');
+          return typeof val === 'string' ? val : '';
+        }
+        return await page.title();
+      } catch {
+        return '';
+      }
+    };
+
+    const doCaptureScreenshot = async (filePath, shotOpts) => {
+      if (useRawCdp) {
+        await rawConn.captureScreenshot(filePath, shotOpts);
+      } else {
+        await captureScreenshot(page, cdp, filePath, shotOpts);
+      }
+      const hash = sha256File(filePath);
+      if (hash) {
+        screenshotSha256[path.basename(filePath)] = hash;
+      }
+    };
+
+    const clearedSiteData = [];
+    for (const origin of opts.clearSiteData) {
+      const res = await clearSiteData(cdp, origin);
+      clearedSiteData.push(res.origin);
     }
 
     if (opts.viewports.length > 0) {
-      await applyViewport(page, cdp, opts.viewports[0], state);
+      await setViewport(opts.viewports[0]);
     }
 
     if (opts.url) {
-      await page.goto(opts.url, { waitUntil, timeout: opts.timeout });
-      addOrigin(allowedOrigins, page.url());
-      if (waitUntil === 'domcontentloaded') {
-        await page.waitForTimeout(350);
-      }
+      await navigateFn(opts.url, { waitUntil, timeout: opts.timeout });
     }
 
     let ensuredEvidenceDir = null;
@@ -850,18 +1249,30 @@ async function runCli(argv) {
       }
       return ensuredEvidenceDir;
     };
-    const snapshot = await captureGateSnapshot(page);
+
+    const snapshot = await captureGateSnapshot(activeTarget);
     const gate = detectBlockingGateSnapshot({
       ...snapshot,
       allowLoginPage: opts.allowLoginPage,
+      allowPaymentPage: opts.allowPaymentPage,
+    });
+
+    const buildHostFacts = () => ({
+      engine: engineName,
+      durationMs: Date.now() - startedAt,
+      capturedAt: new Date().toISOString(),
+      visitedOrigins: [...visitedOrigins],
+      blockedOrigins: [...blockedOrigins],
+      ...(Object.keys(screenshotSha256).length > 0 ? { screenshotSha256 } : {}),
     });
 
     if (gate) {
+      recordVisitedOrigin(blockedOrigins, snapshot.url);
       let screenshotPath = null;
       if (opts.screenshot) {
         const shot = buildScreenshotPath(ensureEvidenceDir(), opts.screenshot, '', false, opts.format);
         screenshotPath = shot.filePath;
-        await captureScreenshot(page, cdp, screenshotPath, {
+        await doCaptureScreenshot(screenshotPath, {
           fullPage: opts.fullPage,
           type: shot.type,
           quality: opts.quality,
@@ -871,9 +1282,13 @@ async function runCli(argv) {
       emitResult(
         {
           status: 'NEEDS_MANUAL_ACTION',
+          engine: engineName,
+          durationMs: Date.now() - startedAt,
           ...gate,
-          url: snapshot.url,
+          url: scrubUrl(snapshot.url),
+          ...(visitedOrigins.size > 0 ? { visitedOrigins: [...visitedOrigins] } : {}),
           ...(screenshotPath ? { screenshot: screenshotPath } : {}),
+          ...(opts.receiptOut ? { hostFacts: buildHostFacts() } : {}),
         },
         2
       );
@@ -881,38 +1296,64 @@ async function runCli(argv) {
     }
 
     if (opts.live) {
-      const liveProbe = await page.evaluate(() => ({
-        shopifyTheme: window.Shopify?.theme
-          ? {
-              id: window.Shopify.theme.id,
-              role: window.Shopify.theme.role,
-              name: window.Shopify.theme.name,
-            }
-          : null,
-        hasPreviewBar: Boolean(document.querySelector('#PBarNextFrameWrapper')),
-      }));
-      const cookies = await ctx.cookies(page.url()).catch(() => []);
+      const liveUrl = await getCurrentUrl();
+      const liveProbe = useRawCdp
+        ? await evalInCdp(rawConn, LIVE_PROBE_EXPR)
+        : await page.evaluate(() => ({
+            shopifyTheme: window.Shopify?.theme
+              ? {
+                  id: window.Shopify.theme.id,
+                  role: window.Shopify.theme.role,
+                  name: window.Shopify.theme.name,
+                }
+              : null,
+            hasPreviewBar: Boolean(document.querySelector('#PBarNextFrameWrapper')),
+          }));
+      let cookies = [];
+      if (useRawCdp) {
+        const ckRes = await rawConn
+          .send('Network.getCookies', liveUrl ? { urls: [liveUrl] } : {})
+          .catch(() => ({ cookies: [] }));
+        cookies = ckRes?.cookies || [];
+      } else {
+        cookies = await ctx.cookies(liveUrl).catch(() => []);
+      }
       const liveGate = evaluateLiveGate({
-        url: page.url(),
-        shopifyTheme: liveProbe.shopifyTheme,
-        hasPreviewBar: liveProbe.hasPreviewBar,
+        url: scrubUrl(liveUrl),
+        shopifyTheme: liveProbe?.shopifyTheme || null,
+        hasPreviewBar: Boolean(liveProbe?.hasPreviewBar),
         previewCookies: cookies,
       });
       if (!liveGate.ok) {
-        emitResult({ status: 'DIRTY_PREVIEW_SESSION', ...liveGate }, 3);
+        emitResult(
+          {
+            status: 'DIRTY_PREVIEW_SESSION',
+            engine: engineName,
+            durationMs: Date.now() - startedAt,
+            ...liveGate,
+            ...(visitedOrigins.size > 0 ? { visitedOrigins: [...visitedOrigins] } : {}),
+            ...(opts.receiptOut ? { hostFacts: buildHostFacts() } : {}),
+          },
+          3
+        );
         return;
       }
     }
 
-    const setViewport = (spec) => applyViewport(page, cdp, spec, state);
     const checkAuthGate = (gateOpts = {}) =>
-      assertNoAuthChallenge(page, {
+      assertNoAuthChallenge(activeTarget, {
         allowLoginPage: opts.allowLoginPage,
+        allowPaymentPage: opts.allowPaymentPage,
         throwOnBlock: true,
         ...gateOpts,
       });
 
-    const refHelpers = createRefHelpers({ page, cdp, cdpUrl: opts.cdp });
+    const refHelpers = createRefHelpers({
+      page: useRawCdp ? null : page,
+      cdp,
+      cdpUrl: opts.cdp,
+      tabKey: opts.tab,
+    });
     const baseSnapshotOpts = {
       interactive: !opts.snapshotFull,
       compact: true,
@@ -922,10 +1363,9 @@ async function runCli(argv) {
       modalAware: opts.modalAware,
     };
     const takeSnapshot = async (overrideOpts = {}) => {
-      const snap = await captureA11ySnapshot(page, cdp, {
-        ...baseSnapshotOpts,
-        ...overrideOpts,
-      });
+      const snap = useRawCdp
+        ? await captureA11ySnapshot(rawConn, { ...baseSnapshotOpts, ...overrideOpts })
+        : await captureA11ySnapshot(page, cdp, { ...baseSnapshotOpts, ...overrideOpts });
       refHelpers.setRefs(snap.refs);
       if (overrideOpts.save !== false) {
         saveSnapshotState(refHelpers.statePath, {
@@ -939,8 +1379,9 @@ async function runCli(argv) {
       return snap;
     };
 
+    const hasMutationAction = Boolean(parsedSteps || opts.check || opts.eval);
     let beforeSnap = null;
-    if (opts.diffSnapshot && (opts.check || opts.eval)) {
+    if (opts.diffSnapshot && hasMutationAction) {
       beforeSnap = await takeSnapshot({ save: false });
     }
 
@@ -954,6 +1395,25 @@ async function runCli(argv) {
 
     let checkResult = null;
     let checkOk = true;
+    let stepsReport = null;
+
+    if (parsedSteps) {
+      stepsReport = await executeSteps(parsedSteps, {
+        cdp,
+        refHelpers,
+        setViewport,
+        navigate: navigateFn,
+        checkAuthGate,
+        takeSnapshot,
+        clearSiteData: (origin) => clearSiteData(cdp, origin),
+        visitedOrigins,
+        timeout: opts.timeout,
+      });
+      if (!stepsReport.ok) {
+        checkOk = false;
+      }
+    }
+
     if (opts.check) {
       const evidenceDir = ensureEvidenceDir();
       let modPath;
@@ -1069,11 +1529,11 @@ async function runCli(argv) {
 
     for (let idx = 0; idx < viewportTargets.length; idx += 1) {
       const vp = viewportTargets[idx];
-      if (vp && (idx > 0 || opts.check || opts.eval)) {
-        await applyViewport(page, cdp, vp, state);
-        await page.waitForTimeout(150);
+      if (vp && (idx > 0 || hasMutationAction)) {
+        await setViewport(vp);
+        await waitForPaint(cdp, { frames: 2, maxWaitMs: 150 });
       }
-      const measured = await measureViewportState(page, opts.expect, opts.inspect, {
+      const measured = await measureViewportState(activeTarget, opts.expect, opts.inspect, {
         assertActionable: opts.assertActionable,
       });
       if (measured.failedExpectations.length > 0) anyFailedExpect = true;
@@ -1086,18 +1546,22 @@ async function runCli(argv) {
         const shot = buildScreenshotPath(ensureEvidenceDir(), opts.screenshot, vp, multiViewport, opts.format);
         shotPath = shot.filePath;
         const doShot = () =>
-          captureScreenshot(page, cdp, shotPath, {
+          doCaptureScreenshot(shotPath, {
             fullPage: opts.fullPage,
             type: shot.type,
             quality: opts.quality,
             clip: opts.clip,
           });
         if (opts.annotate) {
-          const canReuseSnap = finalSnap && !multiViewport && idx === 0 && !opts.check && !opts.eval;
+          const canReuseSnap = finalSnap && !multiViewport && idx === 0 && !hasMutationAction;
           const refsForShot = canReuseSnap
             ? finalSnap.refs
-            : (await captureA11ySnapshot(page, cdp, baseSnapshotOpts)).refs;
-          const ann = await withAnnotatedOverlay(page, cdp, refsForShot, doShot);
+            : (await (useRawCdp
+                ? captureA11ySnapshot(rawConn, baseSnapshotOpts)
+                : captureA11ySnapshot(page, cdp, baseSnapshotOpts))).refs;
+          const ann = useRawCdp
+            ? await withAnnotatedOverlay(rawConn, refsForShot, doShot)
+            : await withAnnotatedOverlay(page, cdp, refsForShot, doShot);
           annotatedCount = ann.annotatedCount;
         } else {
           await doShot();
@@ -1117,7 +1581,9 @@ async function runCli(argv) {
       });
     }
 
-    const platform = await detectPlatformSummary(page);
+    const finalUrl = await getCurrentUrl();
+    recordVisitedOrigin(visitedOrigins, finalUrl);
+    const platform = await detectPlatformSummary(activeTarget);
     const errors = {};
     if (consoleErrors.length) errors.console = consoleErrors;
     if (pageErrors.length) errors.page = pageErrors;
@@ -1130,10 +1596,15 @@ async function runCli(argv) {
 
     const output = {
       status: passed ? 'PASS' : 'FAIL',
-      url: page.url(),
-      title: truncate(await page.title().catch(() => ''), 120),
+      engine: engineName,
+      durationMs: Date.now() - startedAt,
+      url: scrubUrl(finalUrl),
+      title: truncate(scrubSecrets(await getPageTitle()), 120),
+      visitedOrigins: [...visitedOrigins],
+      ...(opts.tab || opts.newTab ? { ...(opts.tab ? { tab: opts.tab } : {}), ...(targetId ? { tabId: targetId } : {}) } : {}),
+      ...(clearedSiteData.length > 0 ? { clearedSiteData } : {}),
       ...(platform ? { platform } : {}),
-      ...(opts.block3p ? { blocked3pCount: state.blocked3pCount } : {}),
+      ...(opts.block3p ? { blocked3pCount: activeState.blocked3pCount } : {}),
       ...(multiViewport
         ? { viewports: viewportReports }
         : {
@@ -1158,6 +1629,7 @@ async function runCli(argv) {
               ? { annotatedCount: viewportReports[0].annotatedCount }
               : {}),
           }),
+      ...(Object.keys(screenshotSha256).length > 0 ? { screenshotSha256 } : {}),
       ...(opts.snapshot && finalSnap
         ? {
             snapshot: {
@@ -1170,22 +1642,32 @@ async function runCli(argv) {
           }
         : {}),
       ...(opts.diffSnapshot && diffReport ? { diff: diffReport } : {}),
+      ...(stepsReport ? { steps: stepsReport } : {}),
       ...(checkResult !== null ? { check: checkResult } : {}),
       ...(hasRuntimeErrors ? { errors } : {}),
+      ...(opts.receiptOut ? { hostFacts: buildHostFacts() } : {}),
     };
 
     emitResult(output, passed ? 0 : 1);
   } finally {
-    if (cleanupFocusGuards) {
-      await cleanupFocusGuards().catch(() => {});
+    if (useRawCdp) {
+      if (rawConn) {
+        await rawConn.close().catch(() => {});
+      }
+    } else {
+      if (cleanupFocusGuards) {
+        await cleanupFocusGuards().catch(() => {});
+      }
+      if (cdp && state.usedDeviceEmulation) {
+        await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
+      }
+      if (cdp) {
+        await cdp.detach().catch(() => {});
+      }
+      if (browser) {
+        await browser.close().catch(() => {});
+      }
     }
-    if (cdp && state.usedDeviceEmulation) {
-      await cdp.send('Emulation.clearDeviceMetricsOverride').catch(() => {});
-    }
-    if (cdp) {
-      await cdp.detach().catch(() => {});
-    }
-    await browser.close().catch(() => {});
   }
 }
 
@@ -1227,7 +1709,7 @@ if (isEntrypoint()) {
     emitResult(
       {
         status: 'FAIL',
-        error: truncate(err?.message || String(err), 300),
+        error: truncate(scrubSecrets(err?.message || String(err)), 300),
       },
       1
     );

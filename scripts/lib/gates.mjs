@@ -3,6 +3,13 @@
  */
 import { truncate } from './env.mjs';
 import { evalInCdp, isCdpLike } from './cdp-core.mjs';
+import {
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  PAYMENT_HOSTS,
+  scrubUrl,
+  VAULT_HOSTS,
+} from './security.mjs';
 
 export class NeedsManualActionError extends Error {
   constructor(payload) {
@@ -26,6 +33,7 @@ export function detectBlockingGateSnapshot({
   bodyTextSample = '',
   selectors = {},
   allowLoginPage = false,
+  allowPaymentPage = false,
 } = {}) {
   let parsedUrl;
   try {
@@ -39,9 +47,36 @@ export function detectBlockingGateSnapshot({
   const normalizedPath = pathname.replace(/\/+$/, '') || '/';
   const titleStr = String(title || '');
   const bodyStr = String(bodyTextSample || '');
+  const safeUrl = scrubUrl(url || '');
 
   const manualNextStep =
     'Stop retrying automatically. Start or switch to a visible session (`BROWSER_HEADLESS=0 .browser/bin/chrome.sh start`), ask the user to complete the login/preview-code/CAPTCHA step once manually in that window, then re-run this check.';
+
+  // 0. Sensitive payment, vault, and identity-provider origins
+  if (!allowPaymentPage && matchesHostList(hostname, PAYMENT_HOSTS)) {
+    return {
+      reason: 'PAYMENT_OR_SENSITIVE_ORIGIN',
+      platform: 'payment',
+      detail: truncate(`Blocked on payment origin at ${safeUrl || '(unknown url)'}`),
+      nextStep: manualNextStep,
+    };
+  }
+  if (matchesHostList(hostname, VAULT_HOSTS)) {
+    return {
+      reason: 'PAYMENT_OR_SENSITIVE_ORIGIN',
+      platform: 'vault',
+      detail: truncate(`Blocked on password-vault origin at ${safeUrl || '(unknown url)'}`),
+      nextStep: manualNextStep,
+    };
+  }
+  if (!allowLoginPage && matchesHostList(hostname, IDENTITY_PROVIDER_HOSTS)) {
+    return {
+      reason: 'IDENTITY_PROVIDER_LOGIN_REQUIRED',
+      platform: 'idp',
+      detail: truncate(`Identity provider login required at ${safeUrl || '(unknown url)'}`),
+      nextStep: manualNextStep,
+    };
+  }
 
   // 1. CAPTCHA / anti-bot challenges (avoid false positives from passive footer badges on full storefronts)
   const isChallengeUrl =
@@ -77,7 +112,7 @@ export function detectBlockingGateSnapshot({
         : hostname.includes('bigcommerce')
           ? 'bigcommerce'
           : 'web',
-      detail: truncate(`Blocked by CAPTCHA or anti-bot challenge at ${url || '(unknown url)'}`),
+      detail: truncate(`Blocked by CAPTCHA or anti-bot challenge at ${safeUrl || '(unknown url)'}`),
       nextStep: manualNextStep,
     };
   }
@@ -87,7 +122,7 @@ export function detectBlockingGateSnapshot({
     return {
       reason: 'SHOPIFY_STOREFRONT_PASSWORD',
       platform: 'shopify',
-      detail: truncate(`Shopify storefront password gate detected at ${url}`),
+      detail: truncate(`Shopify storefront password gate detected at ${safeUrl}`),
       nextStep: manualNextStep,
     };
   }
@@ -103,7 +138,7 @@ export function detectBlockingGateSnapshot({
     return {
       reason: isShopify ? 'SHOPIFY_LOGIN_REQUIRED' : 'LOGIN_REQUIRED',
       platform: isShopify ? 'shopify' : 'web',
-      detail: truncate(`${isShopify ? 'Shopify login' : 'Login'} required at ${url}`),
+      detail: truncate(`${isShopify ? 'Shopify login' : 'Login'} required at ${safeUrl}`),
       nextStep: manualNextStep,
     };
   }
@@ -117,7 +152,7 @@ export function detectBlockingGateSnapshot({
     return {
       reason: 'BIGCOMMERCE_PREVIEW_CODE_REQUIRED',
       platform: 'bigcommerce',
-      detail: truncate(`BigCommerce preview code required at ${url}`),
+      detail: truncate(`BigCommerce preview code required at ${safeUrl}`),
       nextStep: manualNextStep,
     };
   }
@@ -131,7 +166,7 @@ export function detectBlockingGateSnapshot({
     return {
       reason: 'BIGCOMMERCE_LOGIN_REQUIRED',
       platform: 'bigcommerce',
-      detail: truncate(`BigCommerce login required at ${url}`),
+      detail: truncate(`BigCommerce login required at ${safeUrl}`),
       nextStep: manualNextStep,
     };
   }
@@ -300,10 +335,10 @@ export async function captureGateSnapshot(pageOrCdp) {
  */
 export async function assertNoAuthChallenge(
   page,
-  { allowLoginPage = false, throwOnBlock = false, onBlocked = null } = {}
+  { allowLoginPage = false, allowPaymentPage = false, throwOnBlock = false, onBlocked = null } = {}
 ) {
   const snapshot = await captureGateSnapshot(page);
-  const gate = detectBlockingGateSnapshot({ ...snapshot, allowLoginPage });
+  const gate = detectBlockingGateSnapshot({ ...snapshot, allowLoginPage, allowPaymentPage });
   if (!gate) {
     return { ok: true, url: snapshot.url };
   }
@@ -311,7 +346,7 @@ export async function assertNoAuthChallenge(
   const payload = {
     status: 'NEEDS_MANUAL_ACTION',
     ...gate,
-    url: snapshot.url,
+    url: scrubUrl(snapshot.url),
   };
 
   if (throwOnBlock) {

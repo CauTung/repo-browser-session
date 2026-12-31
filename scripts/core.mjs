@@ -7,7 +7,33 @@ export {
   isCdpLike,
   evalInCdp,
   getCdpPageUrl,
+  waitForPaint,
+  clearSiteData,
 } from './lib/cdp-core.mjs';
+
+export {
+  canUseRawCdp,
+  resolveTabRegistryPath,
+  loadTabRegistry,
+  saveTabRegistry,
+  connectRawCdp,
+} from './lib/cdp-client.mjs';
+
+export {
+  parseStepsInput,
+  executeSteps,
+} from './lib/steps.mjs';
+
+export {
+  SENSITIVE_QUERY_KEYS,
+  PAYMENT_HOSTS,
+  VAULT_HOSTS,
+  IDENTITY_PROVIDER_HOSTS,
+  matchesHostList,
+  scrubUrl,
+  scrubSecrets,
+  sha256File,
+} from './lib/security.mjs';
 
 export {
   ActionabilityError,

@@ -281,9 +281,9 @@ export function formatAxTree(
 }
 
 /**
- * Resolve per-port snapshot state path (.browser/logs/snapshot.<port>.json or $TMPDIR fallback).
+ * Resolve per-port (and optional per-tab) snapshot state path (.browser/logs/snapshot.<port>[.<tab>].json or $TMPDIR fallback).
  */
-export function resolveSnapshotStatePath(cdpUrl = '', cwd = process.cwd()) {
+export function resolveSnapshotStatePath(cdpUrl = '', cwd = process.cwd(), tabKey = '') {
   let port = 'default';
   if (cdpUrl) {
     try {
@@ -294,11 +294,20 @@ export function resolveSnapshotStatePath(cdpUrl = '', cwd = process.cwd()) {
       if (m?.[1]) port = m[1];
     }
   }
+  const safeTab = tabKey
+    ? String(tabKey).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
+    : '';
   const browserDir = path.join(cwd, '.browser');
   if (fs.existsSync(browserDir)) {
-    return path.join(browserDir, 'logs', `snapshot.${port}.json`);
+    const fileName = safeTab
+      ? `snapshot.${port}.${safeTab}.json`
+      : `snapshot.${port}.json`;
+    return path.join(browserDir, 'logs', fileName);
   }
-  return path.join(os.tmpdir(), `rbs-snapshot-${port}.json`);
+  const tmpName = safeTab
+    ? `rbs-snapshot-${port}-${safeTab}.json`
+    : `rbs-snapshot-${port}.json`;
+  return path.join(os.tmpdir(), tmpName);
 }
 
 export function saveSnapshotState(statePath, payload) {
@@ -509,7 +518,7 @@ async function collectPasswordBackendNodeIds(cdp) {
           }
         };
         walk(document, 0);
-        return out;
+        return out.length === 0 ? null : out;
       })()`,
       returnByValue: false,
     })
@@ -521,16 +530,20 @@ async function collectPasswordBackendNodeIds(cdp) {
     const props = await cdp
       .send('Runtime.getProperties', { objectId: listObjId, ownProperties: true })
       .catch(() => null);
-    for (const p of props?.result || []) {
-      if (!/^\d+$/.test(p.name) || !p.value?.objectId) continue;
-      const desc = await cdp
-        .send('DOM.describeNode', { objectId: p.value.objectId })
-        .catch(() => null);
-      if (desc?.node?.backendNodeId != null) {
-        ids.add(desc.node.backendNodeId);
-      }
-      await cdp.send('Runtime.releaseObject', { objectId: p.value.objectId }).catch(() => {});
-    }
+    const entries = (props?.result || []).filter(
+      (p) => /^\d+$/.test(p.name) && p.value?.objectId
+    );
+    await Promise.all(
+      entries.map(async (p) => {
+        const desc = await cdp
+          .send('DOM.describeNode', { objectId: p.value.objectId })
+          .catch(() => null);
+        if (desc?.node?.backendNodeId != null) {
+          ids.add(desc.node.backendNodeId);
+        }
+        await cdp.send('Runtime.releaseObject', { objectId: p.value.objectId }).catch(() => {});
+      })
+    );
   } finally {
     await cdp.send('Runtime.releaseObject', { objectId: listObjId }).catch(() => {});
   }
@@ -562,25 +575,35 @@ export async function captureA11ySnapshot(cdpOrPage, maybeCdpOrOpts, maybeOpts) 
     scopeSelector = '',
     modalAware = true,
   } = opts;
+  const scopeTask = scopeSelector
+    ? findScopedBackendNodeId(cdp, scopeSelector)
+    : modalAware
+      ? findTopmostModalBackendNodeId(cdp)
+      : Promise.resolve(null);
+
+  const axTask = cdp
+    .send('Accessibility.enable')
+    .catch(() => {})
+    .then(() => cdp.send('Accessibility.getFullAXTree'));
+
+  const [scopeResult, passwordBackendNodeIds, axRes] = await Promise.all([
+    scopeTask,
+    collectPasswordBackendNodeIds(cdp),
+    axTask,
+  ]);
+
   let rootBackendNodeId = null;
   let modalScoped = false;
-
   if (scopeSelector) {
-    rootBackendNodeId = await findScopedBackendNodeId(cdp, scopeSelector);
-    if (rootBackendNodeId == null) {
+    if (scopeResult == null) {
       throw new Error(`Snapshot scope selector "${scopeSelector}" did not match any element.`);
     }
-  } else if (modalAware) {
-    const modalId = await findTopmostModalBackendNodeId(cdp);
-    if (modalId != null) {
-      rootBackendNodeId = modalId;
-      modalScoped = true;
-    }
+    rootBackendNodeId = scopeResult;
+  } else if (modalAware && scopeResult != null) {
+    rootBackendNodeId = scopeResult;
+    modalScoped = true;
   }
 
-  const passwordBackendNodeIds = await collectPasswordBackendNodeIds(cdp);
-  await cdp.send('Accessibility.enable').catch(() => {});
-  const axRes = await cdp.send('Accessibility.getFullAXTree');
   const formatted = formatAxTree(axRes?.nodes || [], {
     interactive,
     compact,
@@ -613,10 +636,11 @@ export function createRefHelpers({
   cdp,
   cdpUrl = '',
   cwd = process.cwd(),
+  tabKey = '',
   statePath = '',
   initialRefs = null,
 } = {}) {
-  const resolvedStatePath = statePath || resolveSnapshotStatePath(cdpUrl, cwd);
+  const resolvedStatePath = statePath || resolveSnapshotStatePath(cdpUrl, cwd, tabKey);
   let currentRefs = initialRefs ? { ...initialRefs } : null;
 
   const getRefs = () => {

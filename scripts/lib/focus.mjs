@@ -1,28 +1,80 @@
 /**
  * Focus-safe CDP viewport, background tab creation, and window-focus guards.
  */
+import { loadTabRegistry, resolveTabRegistryPath, saveTabRegistry } from './cdp-client.mjs';
+
 const guardedPages = new WeakSet();
 const guardedContexts = new WeakSet();
 
+function isUsablePage(p) {
+  try {
+    if (p.isClosed()) return false;
+    const u = p.url();
+    return (
+      !u.startsWith('devtools://') &&
+      !u.startsWith('chrome-extension://') &&
+      !u.startsWith('chrome://')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function getPageTargetId(ctx, page) {
+  const tmpCdp = await ctx.newCDPSession(page).catch(() => null);
+  if (!tmpCdp) return '';
+  try {
+    const info = await tmpCdp.send('Target.getTargetInfo').catch(() => null);
+    return info?.targetInfo?.targetId || '';
+  } finally {
+    await tmpCdp.detach().catch(() => {});
+  }
+}
+
 /**
- * Pick the primary usable tab (skipping closed, devtools://, chrome://, and extension tabs).
+ * Pick the primary usable tab (skipping closed, devtools://, chrome://, and extension tabs),
+ * or reuse/create a dedicated tab when `tab` or `newTab` is requested.
  */
-export async function selectPrimaryPage(browser, ctx, { allowFocus = false } = {}) {
-  const existing = ctx.pages().find((p) => {
-    try {
-      if (p.isClosed()) return false;
-      const u = p.url();
-      return (
-        !u.startsWith('devtools://') &&
-        !u.startsWith('chrome-extension://') &&
-        !u.startsWith('chrome://')
-      );
-    } catch {
-      return false;
+export async function selectPrimaryPage(
+  browser,
+  ctx,
+  { allowFocus = false, tab = '', newTab = false, cdpUrl = '', cwd = process.cwd() } = {}
+) {
+  const tabKey = String(tab || '').trim();
+  const usable = ctx.pages().filter(isUsablePage);
+
+  if (!tabKey && !newTab) {
+    if (usable[0]) return usable[0];
+    return allowFocus ? ctx.newPage() : createBackgroundPage(browser, ctx);
+  }
+
+  const registryPath = resolveTabRegistryPath(cdpUrl, cwd);
+  const registry = tabKey ? loadTabRegistry(registryPath) : {};
+  const desiredId = tabKey ? registry[tabKey] || tabKey : '';
+
+  if (!newTab && tabKey && usable.length > 0) {
+    for (const p of usable) {
+      const tid = await getPageTargetId(ctx, p);
+      if (tid && (tid === tabKey || tid === desiredId)) {
+        if (registry[tabKey] !== tid) {
+          registry[tabKey] = tid;
+          saveTabRegistry(registryPath, registry);
+        }
+        return p;
+      }
     }
-  });
-  if (existing) return existing;
-  return allowFocus ? ctx.newPage() : createBackgroundPage(browser, ctx);
+  }
+
+  const created = allowFocus ? await ctx.newPage() : await createBackgroundPage(browser, ctx);
+  if (tabKey) {
+    const tid = await getPageTargetId(ctx, created);
+    if (tid) {
+      const nextReg = loadTabRegistry(registryPath);
+      nextReg[tabKey] = tid;
+      saveTabRegistry(registryPath, nextReg);
+    }
+  }
+  return created;
 }
 
 /**
